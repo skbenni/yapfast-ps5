@@ -65,6 +65,25 @@ if "__eh_frame_start" not in text:
            "    } : ro")
     if old not in text:
         raise SystemExit("unexpected .eh_frame rule in linker script")
+    text = text.replace(old, new, 1)
+    path.write_text(text)
+
+path = pathlib.Path("tooling/native/app-symbols.map")
+text = path.read_text()
+if "*;" not in text:
+    old = """{
+    local:
+        _Zn*;
+        _Zd*;
+};"""
+    new = """{
+    local:
+        _Zn*;
+        _Zd*;
+        *;
+};"""
+    if old not in text:
+        raise SystemExit("unexpected app-symbols.map format")
     path.write_text(text.replace(old, new, 1))
 PY
 
