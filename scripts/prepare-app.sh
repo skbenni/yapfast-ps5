@@ -37,8 +37,8 @@ if "libc++.a" not in text:
     if old not in text:
         raise SystemExit("unexpected boilerplate link command; cannot add libc++ archives")
     text = text.replace(old, new, 1)
-old = '"$sdk_root/bin/prospero-lld" -T "$native/ps5-pie.ld" --eh-frame-hdr \\\n'
-new = '"$sdk_root/bin/prospero-lld" --no-dependent-libraries -T "$native/ps5-pie.ld" --eh-frame-hdr \\\n'
+    old = '"$sdk_root/bin/prospero-lld" -T "$native/ps5-pie.ld" --eh-frame-hdr \\\n'
+    new = '"$sdk_root/bin/prospero-lld" --no-dependent-libraries --exclude-libs="libc++.a,libc++abi.a,libunwind.a" -T "$native/ps5-pie.ld" --eh-frame-hdr \\\n'
 if "--no-dependent-libraries" not in text:
     if old not in text:
         raise SystemExit("unexpected boilerplate linker invocation; cannot disable deplibs")
@@ -81,8 +81,6 @@ if "*;" not in text:
         raise SystemExit("could not update app-symbols.map (pattern not matched)")
     path.write_text(new_text)
 PY
-
-echo "app-symbols.map patched"; cat tooling/native/app-symbols.map
 
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
 cp "$root"/app/sce_sys/param.json sce_sys/param.json
