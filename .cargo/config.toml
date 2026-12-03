@@ -1,0 +1,9 @@
+# PS5 std payload target. The host build ignores these sections; the daemon
+# build passes --target targets/x86_64-sie-ps5-std.json with -Z build-std.
+[target.x86_64-sie-ps5-std]
+linker = "/opt/ps5-payload-sdk/bin/prospero-clang"
+rustflags = ["-Zunstable-options", "--cfg", "mio_unsupported_force_waker_pipe"]
+
+[target.x86_64-sie-ps5-std.env]
+CC_x86_64-sie-ps5-std = "/opt/ps5-payload-sdk/bin/prospero-clang"
+AR_x86_64-sie-ps5-std = "/opt/ps5-payload-sdk/bin/prospero-ar"

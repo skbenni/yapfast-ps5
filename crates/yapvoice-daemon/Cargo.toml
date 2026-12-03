@@ -1,0 +1,20 @@
+[package]
+name = "yapvoice-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+yapvoice-proto = { path = "../yapvoice-proto" }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+ps5 = { git = "https://github.com/neokuze/ps5-rust", optional = true, features = ["notify"] }
+ps5-std-rt = { git = "https://github.com/neokuze/ps5-rust", optional = true }
+
+[features]
+default = []
+ps5 = ["dep:ps5", "dep:ps5-std-rt"]
+
+[[bin]]
+name = "yapvoice-daemon"
+path = "src/main.rs"

@@ -1,0 +1,8 @@
+# Generated build output
+/target
+/native-app
+/.deps
+/yapfast-data
+*.log
+
+/out

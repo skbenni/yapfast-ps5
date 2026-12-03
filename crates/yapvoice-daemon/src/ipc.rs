@@ -1,0 +1,240 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::timeout,
+};
+use yapvoice_proto::{Line, MAX_LINE, PROTOCOL_VERSION, parse, parse_flag, unescape};
+
+use crate::{
+    config::Config,
+    log_msg,
+    state::{CallState, Shared},
+    voice::{VoiceBackend, VoiceEvent, from_env},
+};
+
+pub struct Server {
+    pub shared: Arc<Shared>,
+    pub config: Arc<Config>,
+    pub backend: Arc<Mutex<Box<dyn VoiceBackend>>>,
+    pub events: std::sync::mpsc::Sender<VoiceEvent>,
+    pub clients: Arc<AtomicUsize>,
+}
+
+impl Server {
+    pub fn new(shared: Arc<Shared>, config: Arc<Config>, events: std::sync::mpsc::Sender<VoiceEvent>) -> Self {
+        Self {
+            shared,
+            config,
+            backend: Arc::new(Mutex::new(from_env())),
+            events,
+            clients: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub async fn serve(self, listener: TcpListener) {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    log_msg(&format!("accept failed: {error}"));
+                    continue;
+                }
+            };
+            let state = self.shared.clone();
+            let config = self.config.clone();
+            let backend = self.backend.clone();
+            let events = self.events.clone();
+            let clients = self.clients.clone();
+            tokio::spawn(async move {
+                if let Err(error) = handle(stream, peer.to_string(), state, config, backend, events, clients).await {
+                    log_msg(&format!("client {peer} ended: {error}"));
+                }
+            });
+        }
+    }
+}
+
+async fn handle(
+    stream: tokio::net::TcpStream,
+    peer: String,
+    shared: Arc<Shared>,
+    config: Arc<Config>,
+    backend: Arc<Mutex<Box<dyn VoiceBackend>>>,
+    events: std::sync::mpsc::Sender<VoiceEvent>,
+    clients: Arc<AtomicUsize>,
+) -> Result<(), String> {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    let hello = match timeout(Duration::from_secs(10), lines.next_line()).await {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => return Err(error.to_string()),
+        Err(_) => return Err("hello timeout".into()),
+    };
+    let parsed = parse(&hello).ok_or("malformed hello")?;
+    let mut args = parsed.args.into_iter();
+    let version = args.next().and_then(|v| v.parse::<u32>().ok());
+    let token = args.next().unwrap_or_default();
+    let client = args.next().unwrap_or_default();
+    if parsed.verb != "hello" || version != Some(PROTOCOL_VERSION) || token != config.token {
+        let _ = writer.write_all(Line::error(parsed.seq, "auth", "bad hello").as_bytes()).await;
+        let _ = writer.write_all(b"\n").await;
+        return Err("authentication failed".into());
+    }
+    log_msg(&format!("client {peer} ({client}) authenticated"));
+    let _ = writer
+        .write_all(format!("S {} ok {} {}\n", parsed.seq, env!("CARGO_PKG_VERSION"), std::process::id()).as_bytes())
+        .await;
+    for line in shared.snapshot() {
+        let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
+    }
+    let _ = writer.flush().await;
+
+    clients.fetch_add(1, Ordering::SeqCst);
+    let mut subscription = shared.subscribe();
+
+    let result = loop {
+        tokio::select! {
+            incoming = lines.next_line() => {
+                match incoming {
+                    Ok(Some(line)) => {
+                        if line.len() > MAX_LINE {
+                            break Err("line too long".into());
+                        }
+                        let Some(command) = parse(&line) else { continue };
+                        for reply in run(&shared, &config, &backend, &events, command) {
+                            if writer.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = writer.flush().await;
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error.to_string()),
+                }
+            }
+            event = subscription.recv() => {
+                match event {
+                    Ok(line) => {
+                        if writer.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                            break Ok(());
+                        }
+                        let _ = writer.flush().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break Ok(()),
+                }
+            }
+        }
+    };
+
+    let remaining = clients.fetch_sub(1, Ordering::SeqCst) - 1;
+    if remaining == 0 && !config.keep_call_without_app {
+        if let Ok(mut backend) = backend.lock() {
+            let _ = backend.leave();
+        }
+        shared.set(CallState::Idle);
+    }
+    if let Err(error) = &result {
+        log_msg(&format!("client {peer}: {error}"));
+    }
+    result
+}
+
+fn run(
+    shared: &Shared,
+    config: &Config,
+    backend: &Arc<Mutex<Box<dyn VoiceBackend>>>,
+    events: &std::sync::mpsc::Sender<VoiceEvent>,
+    command: Line,
+) -> Vec<String> {
+    let seq = command.seq;
+    match command.verb.as_str() {
+        "status" => shared.snapshot(),
+        "ping" => vec![format!("S {seq} ok {}", command.args.first().map(String::as_str).unwrap_or("0"))],
+        "join" => {
+            let mut guild = command.args.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut channel = command.args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut name = command.args.get(2).map(|v| unescape(v)).unwrap_or_default();
+            if channel == 0 {
+                let (last_guild, last_channel) = config.last_channel_public();
+                guild = last_guild;
+                channel = last_channel;
+            }
+            if guild == 0 || channel == 0 {
+                return vec![Line::error(seq, "no_channel", "no channel to join")];
+            }
+            if name.is_empty() {
+                name = format!("CHANNEL {channel}");
+            }
+            shared.set_call(guild, channel, &name);
+            let joined = match backend.lock() {
+                Ok(mut backend) => backend.join(guild, channel, events.clone()),
+                Err(_) => Err("voice backend poisoned".into()),
+            };
+            match joined {
+                Ok(()) => {
+                    config.save_last_channel(guild, channel);
+                    log_msg(&format!("joined guild {guild} channel {channel}"));
+                    vec![Line::reply(seq, true)]
+                }
+                Err(error) => {
+                    shared.set(CallState::Idle);
+                    vec![Line::error(seq, "join", &error)]
+                }
+            }
+        }
+        "leave" => {
+            let left = match backend.lock() {
+                Ok(mut backend) => backend.leave(),
+                Err(_) => Err("voice backend poisoned".into()),
+            };
+            shared.set(CallState::Idle);
+            match left {
+                Ok(()) => {
+                    log_msg("left the call");
+                    vec![Line::reply(seq, true)]
+                }
+                Err(error) => vec![Line::error(seq, "leave", &error)],
+            }
+        }
+        "mute" => {
+            let muted = parse_flag(command.args.first().map(String::as_str).unwrap_or("0"));
+            if let Ok(mut backend) = backend.lock() {
+                let _ = backend.set_muted(muted);
+            }
+            shared.set_muted(muted);
+            vec![Line::reply(seq, true)]
+        }
+        "deafen" => {
+            let deafened = parse_flag(command.args.first().map(String::as_str).unwrap_or("0"));
+            if let Ok(mut backend) = backend.lock() {
+                let _ = backend.set_deafened(deafened);
+            }
+            shared.set_deafened(deafened);
+            vec![Line::reply(seq, true)]
+        }
+        "volume" => {
+            let user_id = command.args.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let volume = command.args.get(1).and_then(|v| v.parse().ok()).unwrap_or(100);
+            let volume = volume.clamp(0, 200);
+            if let Ok(mut backend) = backend.lock() {
+                let _ = backend.set_volume(user_id, volume);
+            }
+            shared.set_volume(user_id, volume);
+            vec![Line::reply(seq, true)]
+        }
+        "whoami" => vec![Line::reply(seq, true)],
+        other => vec![Line::error(seq, "unknown", &format!("unknown verb {other}"))],
+    }
+}
+
