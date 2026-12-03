@@ -71,20 +71,15 @@ if "__eh_frame_start" not in text:
 path = pathlib.Path("tooling/native/app-symbols.map")
 text = path.read_text()
 if "*;" not in text:
-    old = """{
-    local:
-        _Zn*;
-        _Zd*;
-};"""
-    new = """{
-    local:
-        _Zn*;
-        _Zd*;
-        *;
-};"""
-    if old not in text:
-        raise SystemExit("unexpected app-symbols.map format")
-    path.write_text(text.replace(old, new, 1))
+    import re
+    # Insert a catch-all local rule just before the closing `};` of the version script.
+    pattern = r"(?<!\S);?\s*\n\s*\}"
+    def repl(m):
+        return "\n        *;\n" + m.group(0)
+    new_text = re.sub(pattern, repl, text, count=1)
+    if new_text == text:
+        raise SystemExit("could not update app-symbols.map (pattern not matched)")
+    path.write_text(new_text)
 PY
 
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
