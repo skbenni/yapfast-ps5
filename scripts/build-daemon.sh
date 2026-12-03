@@ -19,6 +19,7 @@ cargo +nightly build \
   -p yapvoice-daemon \
   --features ps5 \
   --target targets/x86_64-sie-ps5-std.json \
+  -Zjson-target-spec \
   -Z build-std=std,panic_abort \
   --release
 
