@@ -36,7 +36,14 @@ new = '''    -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \\
 if "libc++.a" not in text:
     if old not in text:
         raise SystemExit("unexpected boilerplate link command; cannot add libc++ archives")
-    path.write_text(text.replace(old, new, 1))
+    text = text.replace(old, new, 1)
+old = '"$sdk_root/bin/prospero-lld" -T "$native/ps5-pie.ld" --eh-frame-hdr \\\n'
+new = '"$sdk_root/bin/prospero-lld" --no-dependent-libraries -T "$native/ps5-pie.ld" --eh-frame-hdr \\\n'
+if "--no-dependent-libraries" not in text:
+    if old not in text:
+        raise SystemExit("unexpected boilerplate linker invocation; cannot disable deplibs")
+    text = text.replace(old, new, 1)
+path.write_text(text)
 PY
 
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
