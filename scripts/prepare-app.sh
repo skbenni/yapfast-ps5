@@ -22,6 +22,23 @@ if [[ ! -f .yapfast-prepared ]]; then
   touch .yapfast-prepared
 fi
 
+python3 - <<'PY'
+import pathlib
+
+path = pathlib.Path("tools/build.sh")
+text = path.read_text()
+old = '''    -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \\
+    --as-needed "$sdk_root"/target/lib/*.so'''
+new = '''    -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \\
+    "$sdk_root/target/lib/libc++.a" "$sdk_root/target/lib/libc++abi.a" \\
+    "$sdk_root/target/lib/libunwind.a" \\
+    --as-needed "$sdk_root"/target/lib/*.so'''
+if "libc++.a" not in text:
+    if old not in text:
+        raise SystemExit("unexpected boilerplate link command; cannot add libc++ archives")
+    path.write_text(text.replace(old, new, 1))
+PY
+
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
 cp "$root"/app/sce_sys/param.json sce_sys/param.json
 mkdir -p assets
