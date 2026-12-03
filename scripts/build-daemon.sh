@@ -9,13 +9,14 @@ if [[ ! -x "$sdk/bin/prospero-clang" ]]; then
   exit 1
 fi
 
-rustup toolchain install nightly --profile minimal --component rust-src >/dev/null
-rustup component add rust-src --toolchain nightly >/dev/null
+nightly="${RUST_NIGHTLY:-nightly-2026-11-10}"
+rustup toolchain install "$nightly" --profile minimal --component rust-src >/dev/null
+rustup component add rust-src --toolchain "$nightly" >/dev/null
 
 export CARGO_TARGET_X86_64_SIE_PS5_STD_LINKER="$sdk/bin/prospero-clang"
 
 cd "$root"
-cargo +nightly build \
+cargo "+$nightly" build \
   -p yapvoice-daemon \
   --features ps5 \
   --target targets/x86_64-sie-ps5-std.json \

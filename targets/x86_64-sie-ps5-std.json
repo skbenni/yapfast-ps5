@@ -11,7 +11,6 @@
   "metadata": {
     "description": "PS5 payloads with std: FreeBSD std over the ps5-payload-sdk libc",
     "std": true,
-    "standard_library_support": true,
     "host_tools": false
   },
   "linker-flavor": "gnu-cc",
