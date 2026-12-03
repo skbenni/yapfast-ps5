@@ -6,6 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn connect_with_retry(port: u16, seconds: u64) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => return stream,
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    panic!("could not connect to daemon on port {port}: {error}");
+                }
+                sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 fn read_until(reader: &mut BufReader<TcpStream>, needle: &str, seconds: u64) -> String {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut seen = String::new();
@@ -51,7 +66,7 @@ fn joins_and_leaves_a_call() {
     }
     assert!(!token.is_empty(), "daemon did not write a token");
 
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to daemon");
+    let stream = connect_with_retry(port, 5);
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
@@ -111,7 +126,7 @@ fn call_survives_app_disconnect() {
     }
     assert!(!token.is_empty(), "daemon did not write a token");
 
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("first connect");
+    let stream = connect_with_retry(port, 5);
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
@@ -127,7 +142,7 @@ fn call_survives_app_disconnect() {
 
     assert!(child.try_wait().expect("daemon status").is_none(), "daemon exited with the app");
 
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("reconnect");
+    let stream = connect_with_retry(port, 5);
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
