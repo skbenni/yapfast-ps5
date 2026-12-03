@@ -70,8 +70,6 @@ if "__eh_frame_start" not in text:
 
 path = pathlib.Path("tooling/native/app-symbols.map")
 text = path.read_text()
-echo "app-symbols.map BEFORE:"
-cat "$path"
 if "*;" not in text:
     import re
     # Insert a catch-all local rule just before the closing `};` of the version script.
@@ -82,9 +80,9 @@ if "*;" not in text:
     if new_text == text:
         raise SystemExit("could not update app-symbols.map (pattern not matched)")
     path.write_text(new_text)
-echo "app-symbols.map AFTER:"
-cat "$path"
 PY
+
+echo "app-symbols.map patched"; cat tooling/native/app-symbols.map
 
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
 cp "$root"/app/sce_sys/param.json sce_sys/param.json
