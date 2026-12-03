@@ -44,6 +44,28 @@ if "--no-dependent-libraries" not in text:
         raise SystemExit("unexpected boilerplate linker invocation; cannot disable deplibs")
     text = text.replace(old, new, 1)
 path.write_text(text)
+
+path = pathlib.Path("tooling/native/ps5-pie.ld")
+text = path.read_text()
+if "__eh_frame_start" not in text:
+    old = "    .eh_frame_hdr : ALIGN(CONSTANT(MAXPAGESIZE)) {\n        KEEP(*(.eh_frame_hdr))\n    } : ro"
+    new = ("    .eh_frame_hdr : ALIGN(CONSTANT(MAXPAGESIZE)) {\n"
+           "        PROVIDE_HIDDEN(__eh_frame_hdr_start = .);\n"
+           "        KEEP(*(.eh_frame_hdr))\n"
+           "        PROVIDE_HIDDEN(__eh_frame_hdr_end = .);\n"
+           "    } : ro")
+    if old not in text:
+        raise SystemExit("unexpected .eh_frame_hdr rule in linker script")
+    text = text.replace(old, new, 1)
+    old = "    .eh_frame : { KEEP(*(.eh_frame)) } : ro"
+    new = ("    .eh_frame : {\n"
+           "        PROVIDE_HIDDEN(__eh_frame_start = .);\n"
+           "        KEEP(*(.eh_frame))\n"
+           "        PROVIDE_HIDDEN(__eh_frame_end = .);\n"
+           "    } : ro")
+    if old not in text:
+        raise SystemExit("unexpected .eh_frame rule in linker script")
+    path.write_text(text.replace(old, new, 1))
 PY
 
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
