@@ -13,8 +13,6 @@ rustup toolchain install nightly --profile minimal --component rust-src >/dev/nu
 rustup component add rust-src --toolchain nightly >/dev/null
 
 export CARGO_TARGET_X86_64_SIE_PS5_STD_LINKER="$sdk/bin/prospero-clang"
-export "CC_x86_64-sie-ps5-std=$sdk/bin/prospero-clang"
-export "AR_x86_64-sie-ps5-std=$sdk/bin/prospero-ar"
 
 cd "$root"
 cargo +nightly build \
