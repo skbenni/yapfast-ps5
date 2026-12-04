@@ -1,0 +1,312 @@
+use std::time::Duration;
+
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+use crate::discord_text::uuid;
+
+const WAIT: Duration = Duration::from_secs(10 * 60);
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 16;
+const MOST: usize = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Captcha {
+    pub sitekey: String,
+    pub rqdata: Option<String>,
+    pub rqtoken: Option<String>,
+    pub session_id: Option<String>,
+}
+
+impl Captcha {
+    pub fn from_body(body: &Value) -> Option<Self> {
+        if !body["captcha_key"].is_array() || body["captcha_service"] != "hcaptcha" {
+            return None;
+        }
+        let text = |key: &str| body[key].as_str().map(str::to_owned);
+        Some(Self {
+            sitekey: text("captcha_sitekey")?,
+            rqdata: text("captcha_rqdata"),
+            rqtoken: text("captcha_rqtoken"),
+            session_id: text("captcha_session_id"),
+        })
+    }
+
+    pub fn headers<'a>(&'a self, solution: &'a str) -> Vec<(&'static str, &'a str)> {
+        let mut headers = vec![("X-Captcha-Key", solution)];
+        if let Some(rqtoken) = &self.rqtoken {
+            headers.push(("X-Captcha-Rqtoken", rqtoken));
+        }
+        if let Some(session) = &self.session_id {
+            headers.push(("X-Captcha-Session-Id", session));
+        }
+        headers
+    }
+}
+
+pub struct Page {
+    pub url: String,
+    path: String,
+    html: String,
+    listener: TcpListener,
+}
+
+impl Page {
+    pub async fn serve(captcha: &Captcha) -> Result<Self, String> {
+        let listener = TcpListener::bind(("0.0.0.0", 0))
+            .await
+            .map_err(|_| "Could not show the captcha".to_owned())?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| "Could not show the captcha".to_owned())?
+            .port();
+        let path = format!("/captcha/{}", uuid(0).replace('-', ""));
+        let url = format!("http://{}:{port}{path}", local_ip());
+        Ok(Self {
+            html: page(captcha),
+            url,
+            path,
+            listener,
+        })
+    }
+
+    pub async fn solution(&self) -> Result<String, String> {
+        tokio::time::timeout(WAIT, async {
+            let mut requests = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    connection = self.listener.accept(), if requests.len() < MAX_CONNECTIONS => {
+                        let (stream, _) = connection
+                            .map_err(|_| "The captcha page stopped listening".to_owned())?;
+                        requests.push(self.answer(stream));
+                    }
+                    Some(answer) = requests.next() => match answer {
+                        Ok(Some(solution)) => return Ok(solution),
+                        Ok(None) => {}
+                        Err(_) => {}
+                    },
+                }
+            }
+        })
+        .await
+        .map_err(|_| "Nobody solved the captcha in time. Try again.".to_owned())?
+    }
+
+    async fn answer(&self, mut stream: TcpStream) -> Result<Option<String>, String> {
+        let (head, body) = tokio::time::timeout(REQUEST_WAIT, read(&mut stream))
+            .await
+            .map_err(|_| "no request came".to_owned())??;
+        let mut words = head.split(' ');
+        let (method, path) = (words.next(), words.next());
+        if path != Some(self.path.as_str()) {
+            respond(&mut stream, "404 Not Found", "text/plain", b"").await?;
+            return Ok(None);
+        }
+        let body = String::from_utf8_lossy(&body);
+        match method {
+            Some("GET") => {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    self.html.as_bytes(),
+                )
+                .await?;
+                Ok(None)
+            }
+            Some("POST") if !body.trim().is_empty() => {
+                respond(&mut stream, "204 No Content", "text/plain", b"").await?;
+                Ok(Some(body.trim().to_owned()))
+            }
+            _ => {
+                respond(&mut stream, "400 Bad Request", "text/plain", b"").await?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn local_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80")?;
+            Ok(socket.local_addr()?.ip().to_string())
+        })
+        .unwrap_or_else(|_| "127.0.0.1".to_owned())
+}
+
+async fn read(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "the request ended early".to_owned())?;
+        if read == 0 {
+            return Err("the request ended early".to_owned());
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if request.len() > MOST {
+            return Err("the request is too large".to_owned());
+        }
+        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if request.len() - end - 4 >= length {
+                let body = request.split_off(end + 4);
+                return Ok((head, body));
+            }
+        }
+    }
+}
+
+async fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    kind: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|_| "could not answer the captcha page".to_owned())?;
+    stream
+        .write_all(body)
+        .await
+        .map_err(|_| "could not answer the captcha page".to_owned())?;
+    stream
+        .shutdown()
+        .await
+        .map_err(|_| "could not answer the captcha page".to_owned())?;
+    Ok(())
+}
+
+fn page(captcha: &Captcha) -> String {
+    let script = |value: &str| {
+        serde_json::to_string(value)
+            .unwrap_or_default()
+            .replace("</", "<\\/")
+    };
+    let rqdata = captcha.rqdata.as_deref().map_or("null".to_owned(), script);
+    let api = "render=explicit&onload=ready&recaptchacompat=off&host=discord.com";
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Discord Captcha - Yapfast</title>
+<style>
+  body {{ margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px;
+    background: #1e1f22; color: #dbdee1; font: 15px system-ui, sans-serif; }}
+  h1 {{ font-size: 20px; margin: 0; }}
+  p {{ margin: 0; color: #b5bac1; }}
+</style>
+<h1>Discord Captcha</h1>
+<p id="note">Discord wants to check you're a person before continuing.</p>
+<div id="captcha"></div>
+<script>
+  const sitekey = {sitekey};
+  const rqdata = {rqdata};
+  const note = document.getElementById("note");
+  function ready() {{
+    const id = hcaptcha.render("captcha", {{ sitekey, theme: "dark", callback: solved }});
+    if (rqdata) hcaptcha.setData(id, {{ rqdata }});
+  }}
+  async function solved(solution) {{
+    note.textContent = "Sending it to Yapfast...";
+    try {{
+      const answer = await fetch(location.pathname, {{ method: "POST", body: solution }});
+      note.textContent = answer.ok
+        ? "Done. You can close this page and go back to Yapfast."
+        : "Yapfast didn't take it. Try again in Yapfast.";
+    }} catch {{
+      note.textContent = "Yapfast stopped waiting. Try again in Yapfast.";
+    }}
+  }}
+</script>
+<script src="https://js.hcaptcha.com/1/api.js?{api}" async defer></script>
+</html>
+"#,
+        sitekey = script(&captcha.sitekey),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn captcha() -> Captcha {
+        Captcha::from_body(&json!({
+            "captcha_key": ["captcha-required"],
+            "captcha_service": "hcaptcha",
+            "captcha_sitekey": "a9b5fb07-92ff-493f-86fe-352a2803b3df",
+            "captcha_rqdata": "data</script>",
+            "captcha_rqtoken": "token",
+            "captcha_session_id": "session",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reads_discords_captcha() {
+        let captcha = captcha();
+        assert_eq!(captcha.rqdata.as_deref(), Some("data</script>"));
+        assert_eq!(
+            captcha.headers("solved"),
+            [
+                ("X-Captcha-Key", "solved"),
+                ("X-Captcha-Rqtoken", "token"),
+                ("X-Captcha-Session-Id", "session"),
+            ]
+        );
+        assert!(Captcha::from_body(&json!({"captcha_key": ["x"]})).is_none());
+    }
+
+    #[tokio::test]
+    async fn serves_the_page_and_takes_the_solution() {
+        let page = Page::serve(&captcha()).await.unwrap();
+        let path = page.path.clone();
+        let address = std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            page.listener.local_addr().unwrap().port(),
+        ));
+        let solution = tokio::spawn(async move { page.solution().await });
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let html = String::from_utf8_lossy(&answer);
+        assert!(html.contains("host=discord.com"), "{html}");
+        assert!(html.contains(r#""data<\/script>""#), "{html}");
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request =
+            format!("POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 6\r\n\r\nsolved");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 204 No Content\r\n"));
+        assert_eq!(solution.await.unwrap().unwrap(), "solved");
+    }
+}

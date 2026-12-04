@@ -1,5 +1,7 @@
 mod config;
 #[cfg(feature = "discord-text")]
+mod discord_captcha;
+#[cfg(feature = "discord-text")]
 mod discord_text;
 mod ipc;
 mod state;
