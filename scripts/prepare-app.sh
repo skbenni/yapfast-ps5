@@ -17,7 +17,7 @@ if [[ ! -f .yapfast-prepared ]]; then
   make init \
     TITLE_ID=PPSA19999 \
     APP_NAME="Yapfast" \
-    APP_CATEGORY=media \
+    APP_CATEGORY=game \
     CONTENT_SUFFIX=YAPFASTPS5000001
   touch .yapfast-prepared
 fi
@@ -92,7 +92,7 @@ if "*;" not in text:
 PY
 
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
-cp "$root"/app/sce_sys/param.json sce_sys/param.json
+cp "$root"/app/sce_sys/param-games.json sce_sys/param.json
 mkdir -p assets
 
 echo "native-app prepared at $app"

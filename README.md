@@ -14,9 +14,9 @@ GitHub Actions workflow that builds everything.
 ```
 +---------------------------+        TCP 127.0.0.1:17777        +---------------------------+
 |  Native PS5 title         | <--------------------------------> |  yapvoice-daemon (ELF)    |
-|  PPSA19999, Media shelf   |        line protocol, token        |  started via elfldr       |
+|  PPSA19999, Games shelf   |        line protocol, token        |  started via elfldr       |
 |  libSceVideoOut + Pad     |                                    |  survives app close/game  |
-|  no listen() (sandbox)    |                                    |  voice WS + UDP + DAVE    |
+|  client only (no listen)  |                                    |  voice WS + UDP + DAVE    |
 +---------------------------+                                    +---------------------------+
             |                                                                |
             | starts the daemon if offline:                                  |  Discord
@@ -25,8 +25,8 @@ GitHub Actions workflow that builds everything.
 
 Why this split solves the requirement:
 
-- The Media-category sandbox forbids `listen()` in the title, so the **daemon
-  listens** and the app only connects.
+- The title only connects to the daemon; the **daemon listens** for that
+  connection.
 - A payload started through an ELF loader is its own process. Closing the app
   or launching a game does not stop it; the voice connection stays up.
 - The app can start the daemon itself through the local ELF loader that
@@ -42,7 +42,7 @@ Why this split solves the requirement:
 | Native title, controller UI, daemon autostart (`app/`) | Written, syntax-checked, built in CI, not yet run on hardware |
 | On-screen keyboard for guild ID, channel ID and name | Written, syntax-checked |
 | Call keeps running when the app closes | Host-tested against the real daemon (`call_survives_app_disconnect`) |
-| Media shelf metadata (`app/sce_sys/param.json`) | Done (category 65536, badge 2) |
+| Games shelf metadata (`app/sce_sys/param-games.json`) | Used by the CI package (category 0, badge 1) |
 | **Real Discord voice backend** | **Not linked yet** (mock only) - see below |
 | Text chat composer with the controller | Not started (needs a text backend) |
 
@@ -56,7 +56,7 @@ into the daemon. That is milestone 2, described below.
 | Requested | Implemented here | Verified how |
 | --- | --- | --- |
 | Install through a payload | `yapvoice-daemon.elf` loaded via elfldr on 9021; the app also starts it | ELF built in CI; loader upload script `scripts/deploy-daemon.ps1`; hardware pending |
-| App in the Media row | `param.json` category 65536 / badge 2 | Packaged in CI; `param-games.json` fallback if the sandbox blocks loopback |
+| App in the Games row | `param-games.json` category 0 / badge 1 | Packaged in CI |
 | PS5 UI, full controller | `app/src/main.cpp`: stick/L1/R1 navigation, Cross/Square/Circle/Triangle, on-screen keyboard for guild/channel/name | `g++ -fsyntax-only -Wall -Wextra -Werror`; CI `make app` |
 | Join a call | `JOIN LAST` and `JOIN BY ID`; daemon `join` command | Host integration test `joins_and_leaves_a_call` |
 | Call moves to the payload and survives closing the app | The daemon is a separate process started by elfldr, not a child of the title; only TCP 17777 links them | Host test `call_survives_app_disconnect` joins, closes the app socket, reconnects and still sees the call |
@@ -115,7 +115,7 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
    `PPSA19999.ffpkg` (if built), `yapvoice-daemon.elf`, and the checksums.
 2. With **kstuff** and **ShadowMountPlus** active, copy `PPSA19999/` (or the
    `.ffpkg`) to `/data/homebrew/` and let ShadowMountPlus register it.
-   The app then appears in the **Media** row.
+   The app then appears in the **Games** row.
 3. Start `yapvoice-daemon.elf` once through your payload manager or
    `scripts/deploy-daemon.ps1` (ELF loader on port 9021). You can also skip
    this: the app uploads its bundled ELF to 9021 itself when the daemon is not
@@ -123,9 +123,12 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
 4. Start the app. It reads `/data/yapfast/token` (created by the daemon) and
    connects to `127.0.0.1:17777`.
 
-If the Media sandbox refuses the app's `connect()`, replace
-`app/sce_sys/param.json` with `app/sce_sys/param-games.json` (Games row,
-category 0). The daemon is unaffected; it runs outside the title sandbox.
+The CI package uses the Games category so the title can use the controller and
+local socket connection to the daemon. The Media-category metadata remains in
+`app/sce_sys/param.json`; select that file in `scripts/prepare-app.sh` if you
+need to build a Media variant. The PLD Manager API's `/loadpayload:{...}` route
+is for ELF payloads such as `yapvoice-daemon.elf`, not the app folder or FFPKG;
+ShadowMountPlus registers and launches the native app.
 
 ## Using the app
 
@@ -182,5 +185,5 @@ must not be linked at all.
   `native-app/sce_sys/`.
 - Third-party Discord clients are against Discord's ToS. The upstream README
   covers that risk; it applies here too.
-- `PPSA19999` uses the Media category (65536). Firmware/kstuff combinations
-  differ; the Games-category fallback exists for a reason.
+- The CI package uses the Games category (0). Firmware/kstuff combinations
+  differ; the Media-category metadata remains available in `app/sce_sys/param.json`.
