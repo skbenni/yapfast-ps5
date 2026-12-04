@@ -36,7 +36,7 @@ use tokio_tungstenite::{
 
 use crate::{
     discord_captcha::{Captcha, Page},
-    notify,
+    log_msg, notify,
     state::Shared,
 };
 
@@ -210,6 +210,7 @@ fn publish_qr(shared: &Shared, url: &str) -> Result<(), String> {
         .map(|color| if *color == QrColor::Dark { '1' } else { '0' })
         .collect();
     publish(shared, "auth_qr", &[width.to_string(), bits]);
+    log_msg(&format!("auth QR published ({width}): {url}"));
     Ok(())
 }
 
@@ -244,6 +245,7 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
         return Err("Discord QR login is already running".into());
     }
     let _guard = AuthGuard;
+    log_msg("auth: starting Discord QR link");
     publish(&shared, "auth_status", &["CONNECTING".into()]);
     let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048))
         .await
@@ -327,13 +329,16 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                 let payload = encrypted_bytes(&key, &message["encrypted_user_payload"])?;
                 let identity = String::from_utf8_lossy(&payload);
                 let name = identity.split(':').nth(3).unwrap_or("Discord user");
+                log_msg(&format!("auth: scanned by {name}"));
                 publish(&shared, "auth_status", &[format!("SCANNED {name}")]);
             }
             "pending_login" => {
                 let ticket = message["ticket"]
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a login ticket".to_owned())?;
+                log_msg("auth: trading login ticket");
                 let encrypted = solve_login(ticket, &shared, &mut socket, &mut heartbeat).await?;
+                log_msg("auth: login token received");
                 let token = String::from_utf8(encrypted_bytes(&key, &Value::String(encrypted))?)
                     .map_err(|_| "Discord returned an invalid login".to_owned())?;
                 if token.is_empty() || token.chars().any(char::is_whitespace) {
@@ -410,6 +415,7 @@ async fn solve_login(
                     return Err("Discord did not accept the captcha. Try again.".into());
                 }
                 let page = Page::serve(&captcha).await?;
+                log_msg(&format!("auth: captcha page at {}", page.url));
                 publish_qr(shared, &page.url)?;
                 publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
                 notify("Yapfast", "Solve the Discord captcha on your phone");
@@ -435,6 +441,10 @@ async fn solve_login(
                         },
                     }
                 };
+                log_msg(&format!(
+                    "auth: captcha solution received ({} chars)",
+                    solution.len()
+                ));
                 publish(shared, "auth_qr", &["0".into(), String::new()]);
                 publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
                 solved = Some((captcha, solution));
@@ -468,8 +478,13 @@ async fn remote_auth_login(
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    log_msg(&format!(
+        "auth: login POST returned HTTP {}",
+        status.as_u16()
+    ));
     if !status.is_success() {
         if let Some(captcha) = Captcha::from_body(&value) {
+            log_msg("auth: Discord asked for hCaptcha");
             return Err(LoginError::Captcha(captcha));
         }
         let message = value["message"]
