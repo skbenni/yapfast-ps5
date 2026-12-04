@@ -19,8 +19,8 @@ GitHub Actions workflow that builds everything.
 |  client only (no listen)  |                                    |  voice WS + UDP + DAVE    |
 +---------------------------+                                    +---------------------------+
             |                                                                |
-            | starts the daemon if offline:                                  |  Discord
-            +-- uploads /app0/assets/yapvoice-daemon.elf -> :9021 ----------+  voice
+            | app connects only; daemon is started separately:               |  Discord
+            +----------------------------------------------------------------+  voice
 ```
 
 Why this split solves the requirement:
@@ -39,7 +39,7 @@ Why this split solves the requirement:
 | IPC protocol (`crates/yapvoice-proto`) | Done, host-tested |
 | Daemon lifecycle, auth, call state, mute/deafen, reconnect (`crates/yapvoice-daemon`) | Done, host-tested with mock backend |
 | PS5 ELF build (Rust `std` + tokio, ps5-payload-sdk) | Wired in CI, not yet run on hardware |
-| Native title, controller UI, daemon autostart (`app/`) | Written, syntax-checked, built in CI, not yet run on hardware |
+| Native title, controller UI, daemon IPC (`app/`) | Written, syntax-checked, built in CI, not yet run on hardware |
 | On-screen keyboard for guild ID, channel ID and name | Written, syntax-checked |
 | Call keeps running when the app closes | Host-tested against the real daemon (`call_survives_app_disconnect`) |
 | Games shelf metadata (`app/sce_sys/param-games.json`) | Used by the CI package (category 0, badge 1) |
@@ -55,7 +55,7 @@ into the daemon. That is milestone 2, described below.
 
 | Requested | Implemented here | Verified how |
 | --- | --- | --- |
-| Install through a payload | `yapvoice-daemon.elf` loaded via elfldr on 9021; the app also starts it | ELF built in CI; loader upload script `scripts/deploy-daemon.ps1`; hardware pending |
+| Install through a payload | `yapvoice-daemon.elf` loaded separately via the payload manager or elfldr on 9021 | ELF built in CI; loader upload script `scripts/deploy-daemon.ps1`; hardware pending |
 | App in the Games row | `param-games.json` category 0 / badge 1 | Packaged in CI |
 | PS5 UI, full controller | `app/src/main.cpp`: stick/L1/R1 navigation, Cross/Square/Circle/Triangle, on-screen keyboard for guild/channel/name | `g++ -fsyntax-only -Wall -Wextra -Werror`; CI `make app` |
 | Join a call | `JOIN LAST` and `JOIN BY ID`; daemon `join` command | Host integration test `joins_and_leaves_a_call` |
@@ -64,15 +64,15 @@ into the daemon. That is milestone 2, described below.
 
 ### Persistence, precisely
 
-When the app starts the daemon it sends the ELF to the **elfldr process**
-(port 9021). elfldr's own design launches every payload into a separate process
-that keeps running in the background, even while playing a game, and survives
-the uploader going away. The daemon is therefore not a child of the title:
-closing the app, or the system launching a game, removes the app process but not
-the daemon. The app is only a view: every join/mute/deafen goes to the daemon
-over `127.0.0.1:17777`, and the daemon ignores the app disconnecting
-(`keep_call_without_app` defaults to `1`). The integration test reproduces
-exactly this sequence against the real daemon.
+Start the daemon separately through the payload manager or elfldr on port 9021.
+elfldr launches every payload into a separate process that keeps running in the
+background, even while playing a game, and survives the uploader going away.
+The daemon is therefore not a child of the title: closing the app, or the system
+launching a game, removes the app process but not the daemon. The app only
+connects to the daemon over `127.0.0.1:17777`; it can also open without a daemon
+and displays its offline state. The daemon ignores the app disconnecting
+(`keep_call_without_app` defaults to `1`). The integration test reproduces this
+sequence against the real daemon.
 
 
 ## Build
@@ -86,8 +86,8 @@ It runs, in order:
 2. Installs the PS5 Payload SDK v0.45.
 3. `cargo +nightly build -Z build-std` for `targets/x86_64-sie-ps5-std.json`
    -> `yapvoice-daemon.elf`.
-4. Clones the native-app boilerplate, overlays `app/src`, injects the daemon ELF
-   into `assets/`, builds the title folder and (best effort) the `.ffpkg`.
+4. Clones the native-app boilerplate, overlays `app/src`, builds the title folder
+   and (best effort) the `.ffpkg`.
 5. Uploads `out/` as the `yapfast-ps5` artifact; on a `v*` tag it also creates a
    GitHub release.
 
@@ -116,15 +116,14 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
 2. With **kstuff** and **ShadowMountPlus** active, copy `PPSA19999/` (or the
    `.ffpkg`) to `/data/homebrew/` and let ShadowMountPlus register it.
    The app then appears in the **Games** row.
-3. Start `yapvoice-daemon.elf` once through your payload manager or
-   `scripts/deploy-daemon.ps1` (ELF loader on port 9021). You can also skip
-   this: the app uploads its bundled ELF to 9021 itself when the daemon is not
-   running.
-4. Start the app. It reads `/data/yapfast/token` (created by the daemon) and
-   connects to `127.0.0.1:17777`.
+3. Start `yapvoice-daemon.elf` separately through your payload manager or
+   `scripts/deploy-daemon.ps1` (ELF loader on port 9021) if voice features are
+   needed.
+4. Start the app. It connects to `127.0.0.1:17777` when the daemon is running;
+   otherwise it opens with the daemon offline.
 
-The CI package uses the Games category so the title can use the controller and
-local socket connection to the daemon. The Media-category metadata remains in
+The CI package uses the Games category. The app does not upload or start the
+daemon itself. The Media-category metadata remains in
 `app/sce_sys/param.json`; select that file in `scripts/prepare-app.sh` if you
 need to build a Media variant. The PLD Manager API's `/loadpayload:{...}` route
 is for ELF payloads such as `yapvoice-daemon.elf`, not the app folder or FFPKG;
