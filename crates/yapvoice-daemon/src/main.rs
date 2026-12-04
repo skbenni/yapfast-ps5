@@ -20,9 +20,10 @@ fn main() {
     #[cfg(feature = "ps5")]
     use ps5_std_rt as _;
 
+    install_panic_hook();
+    notify("Yapfast voice", "daemon starting");
     let config = std::sync::Arc::new(Config::load());
     init_log(&config.log_path());
-    install_panic_hook();
     log_msg(&format!(
         "yapvoice-daemon {} starting, data {}",
         env!("CARGO_PKG_VERSION"),
