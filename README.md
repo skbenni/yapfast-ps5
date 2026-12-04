@@ -1,6 +1,6 @@
 # Yapfast for PS5
 
-Yapfast as a native PS5 Media app with a **background voice payload**: join a
+Yapfast as a native PS5 app with a **background voice payload**: join a
 call in the app, close it, start a game, and the call keeps running in the
 payload.
 
@@ -16,7 +16,7 @@ GitHub Actions workflow that builds everything.
 |  Native PS5 title         | <--------------------------------> |  yapvoice-daemon (ELF)    |
 |  PPSA19999, Games shelf   |        line protocol, token        |  started via elfldr       |
 |  libSceVideoOut + Pad     |                                    |  survives app close/game  |
-|  client only (no listen)  |                                    |  voice WS + UDP + DAVE    |
+|  client only (no listen)  |                                    |  voice backend stub      |
 +---------------------------+                                    +---------------------------+
             |                                                                |
             | app connects only; daemon is started separately:               |  Discord
@@ -29,8 +29,8 @@ Why this split solves the requirement:
   connection.
 - A payload started through an ELF loader is its own process. Closing the app
   or launching a game does not stop it; the voice connection stays up.
-- The app can start the daemon itself through the local ELF loader that
-  ShadowMountPlus exposes on port 9021.
+- Start the daemon separately through the payload manager or the ELF loader on
+  port 9021; the app only connects to it.
 
 ## Status
 
@@ -44,12 +44,12 @@ Why this split solves the requirement:
 | Call keeps running when the app closes | Host-tested against the real daemon (`call_survives_app_disconnect`) |
 | Games shelf metadata (`app/sce_sys/param-games.json`) | Used by the CI package (category 0, badge 1) |
 | **Real Discord voice backend** | **Not linked yet** (mock only) - see below |
-| Text chat composer with the controller | Not started (needs a text backend) |
+| Text chat | UI shell present; actual messages need a Discord text backend |
 
 **Read this before expecting a working call:** the daemon currently runs a mock
-voice backend. The call UI, persistence, IPC, auth, reconnection, packaging and
-build pipeline exist; the Discord voice engine itself still has to be moved
-into the daemon. That is milestone 2, described below.
+voice backend. The UI has Chat and Voice views, but the Discord account, server,
+channel and text-message backend is not linked. Screen capture and Discord Go
+Live are also not implemented. The real voice engine is a later milestone.
 
 ## Requirement check
 
@@ -57,7 +57,7 @@ into the daemon. That is milestone 2, described below.
 | --- | --- | --- |
 | Install through a payload | `yapvoice-daemon.elf` loaded separately via the payload manager or elfldr on 9021 | ELF built in CI; loader upload script `scripts/deploy-daemon.ps1`; hardware pending |
 | App in the Games row | `param-games.json` category 0 / badge 1 | Packaged in CI |
-| PS5 UI, full controller | `app/src/main.cpp`: stick/L1/R1 navigation, Cross/Square/Circle/Triangle, on-screen keyboard for guild/channel/name | `g++ -fsyntax-only -Wall -Wextra -Werror`; CI `make app` |
+| PS5 UI, controller navigation | `app/src/main.cpp`: D-pad pane navigation, L1/R1 Chat/Voice pages, Cross/Square/Circle/Triangle, on-screen ID keyboard | CI `make app` |
 | Join a call | `JOIN LAST` and `JOIN BY ID`; daemon `join` command | Host integration test `joins_and_leaves_a_call` |
 | Call moves to the payload and survives closing the app | The daemon is a separate process started by elfldr, not a child of the title; only TCP 17777 links them | Host test `call_survives_app_disconnect` joins, closes the app socket, reconnects and still sees the call |
 | Voice audio itself | **Not yet**: `voice/discord.rs` is a stub, `voice/mock.rs` is active | Needs the milestone-2 port |
@@ -86,8 +86,9 @@ It runs, in order:
 2. Installs the PS5 Payload SDK v0.45.
 3. `cargo +nightly build -Z build-std` for `targets/x86_64-sie-ps5-std.json`
    -> `yapvoice-daemon.elf`.
-4. Clones the native-app boilerplate, overlays `app/src`, builds the title folder
-   and (best effort) the `.ffpkg`.
+4. Clones the native-app boilerplate, overlays `app/src`, patches its video loop
+   for continuous controller polling, and builds the validated title folder and
+   (best effort) the `.ffpkg`.
 5. Uploads `out/` as the `yapfast-ps5` artifact; on a `v*` tag it also creates a
    GitHub release.
 
@@ -99,7 +100,6 @@ Locally, on Linux/WSL:
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 bash scripts/build-daemon.sh        # -> target/x86_64-sie-ps5-std/release/yapvoice-daemon
 bash scripts/prepare-app.sh
-cp target/x86_64-sie-ps5-std/release/yapvoice-daemon native-app/assets/yapvoice-daemon.elf
 cd native-app && make app && make ffpkg
 ```
 
@@ -131,11 +131,13 @@ ShadowMountPlus registers and launches the native app.
 
 ## Using the app
 
-- Left stick / L1 / R1: choose JOIN LAST, JOIN BY ID, LEAVE, MUTE, DEAFEN.
-- Options opens the on-screen keyboard: type guild ID, channel ID and an optional
-  name with the left stick (L1/R1 switches field, Square backspace, Options joins).
-  Guild and channel IDs are in Discord's channel link.
-- Cross: activate. Square: mute. Circle: leave. Triangle: join last.
+- D-pad left/right moves between the server rail, channel list, content and call
+  panel; up/down selects. L1/R1 switches between Chat and Voice.
+- Cross selects. Options opens the on-screen keyboard for guild/channel IDs and
+  an optional name (L1/R1 changes field, Square backspace, Options joins).
+- Square mutes, Circle leaves and Triangle joins the last voice channel.
+- Guild and channel IDs are available in Discord's channel link.
+- The Chat view currently reports that no Discord text session is linked.
 - The daemon remembers the last guild/channel (`/data/yapfast/config.txt`).
   Pick the channel once in Discord, then JOIN LAST works from then on.
 - Calls persist when the app closes; the daemon keeps the voice connection.

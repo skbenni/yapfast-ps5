@@ -105,6 +105,42 @@ if "const std::uint64_t relro_file = congruent_offset(copied_file_end, relro_sta
     if old not in text:
         raise SystemExit("unexpected native writer copy loop; cannot relocate RELRO data")
     text = text.replace(old, new, 1)
+path.write_text(text)
+
+path = pathlib.Path("src/demo_renderer.cpp")
+text = path.read_text()
+old = '''    (void)sceVideoOutWaitVblank(video);
+    notify(ready_message);
+
+    // Returning from main or calling exit crashes this launch context.
+    for (;;)
+        (void)sceKernelUsleep(1000000);'''
+new = '''    (void)sceVideoOutWaitVblank(video);
+    notify(ready_message);
+
+    std::int32_t buffer_index = 1;
+    for (;;)
+    {
+        if (buffer_index == 0)
+        {
+            draw(first);
+            flush_range(mapped, frame_bytes);
+        }
+        else
+        {
+            draw(second);
+            flush_range(second_frame, frame_bytes);
+        }
+        if (sceVideoOutSubmitFlip(video, buffer_index, 1, 1) < 0)
+            halt("Yapfast: frame flip failed");
+        (void)sceVideoOutWaitVblank(video);
+        buffer_index ^= 1;
+        (void)sceKernelUsleep(16000);
+    }'''
+if "buffer_index ^= 1;" not in text:
+    if old not in text:
+        raise SystemExit("unexpected renderer loop; cannot poll controller input continuously")
+    text = text.replace(old, new, 1)
     path.write_text(text)
 
 path = pathlib.Path("tooling/native/app-symbols.map")

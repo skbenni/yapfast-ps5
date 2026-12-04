@@ -67,12 +67,27 @@ fn main() {
 }
 
 fn pump(receiver: mpsc::Receiver<VoiceEvent>, shared: std::sync::Arc<Shared>) {
+    let mut last_state = state::CallState::Idle;
     while let Ok(event) = receiver.recv() {
         match event {
-            VoiceEvent::State(call) => shared.set(call),
+            VoiceEvent::State(call) => {
+                if call != last_state {
+                    let message = match call {
+                        state::CallState::Idle => "Call ended",
+                        state::CallState::Connecting => "Connecting to call",
+                        state::CallState::Connected => "Call connected",
+                    };
+                    notify("Yapfast voice", message);
+                    last_state = call;
+                }
+                shared.set(call);
+            }
             VoiceEvent::Participants(participants) => shared.set_participants(participants),
             VoiceEvent::Speaking(levels) => shared.set_speaking(&levels),
-            VoiceEvent::Error(error) => log_msg(&format!("voice error: {error}")),
+            VoiceEvent::Error(error) => {
+                log_msg(&format!("voice error: {error}"));
+                notify("Yapfast voice", &error);
+            }
         }
     }
 }
