@@ -79,12 +79,14 @@ jobs:
       - name: Prepare native app
         run: |
           bash scripts/prepare-app.sh
-          cp yapvoice-daemon.elf native-app/assets/yapvoice-daemon.elf
           ls -lh native-app/assets/
 
       - name: Build app title folder
         working-directory: native-app
         run: make app
+
+      - name: Validate PS5 app load segments
+        run: python3 scripts/validate-ps5-app.py native-app/dist/PPSA19999/eboot.bin
 
       - name: Build FFPKG (best effort)
         working-directory: native-app

@@ -18,8 +18,6 @@ namespace
 {
 constexpr int kProtocol = 1;
 constexpr unsigned short kPort = 17777;
-constexpr unsigned short kElfldrPort = 9021;
-constexpr const char *kDaemonPath = "/app0/assets/yapvoice-daemon.elf";
 constexpr const char *kTokenPath = "/data/yapfast/token";
 
 std::string read_text(const char *path, std::size_t limit)
@@ -202,42 +200,13 @@ void Client::connect_if_needed()
     if (fd_ < 0)
     {
         snapshot_.linked = false;
-        if (now - last_launch_ >= 10)
-        {
-            last_launch_ = now;
-            launch_daemon();
-            fd_ = connect_to(kPort);
-        }
-        if (fd_ < 0)
-        {
-            return;
-        }
+        return;
     }
 
     const std::string token = trim(read_text(kTokenPath, 1u << 20));
     send_line("C " + std::to_string(seq_++) + " hello " + std::to_string(kProtocol) + " " +
               (token.empty() ? std::string("missing") : token) + " ps5-app");
     snapshot_.linked = true;
-}
-
-void Client::launch_daemon()
-{
-    const std::string elf = read_text(kDaemonPath, 64u << 20);
-    if (elf.size() < 4)
-    {
-        return;
-    }
-    int descriptor = connect_to(kElfldrPort);
-    if (descriptor < 0)
-    {
-        return;
-    }
-    const bool sent = send_all(descriptor, elf.data(), elf.size());
-    close(descriptor);
-    if (sent)
-    {
-        usleep(700 * 1000);
-    }
 }
 
 void Client::send_line(const std::string &line)

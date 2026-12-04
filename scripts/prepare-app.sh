@@ -77,6 +77,36 @@ if "__eh_frame_start" not in text:
     text = text.replace(old, new, 1)
     path.write_text(text)
 
+path = pathlib.Path("tooling/native/sce_module_writer.cpp")
+text = path.read_text()
+if "const std::uint64_t relro_file = congruent_offset(copied_file_end, relro_start);" not in text:
+    old = "const std::uint64_t relro_end = blocks_address + blocks.data.size();"
+    new = old + "\n    const std::uint64_t relro_file = congruent_offset(copied_file_end, relro_start);"
+    if old not in text:
+        raise SystemExit("unexpected native writer RELRO layout; cannot align load segment")
+    text = text.replace(old, new, 1)
+
+    old = "const std::uint64_t dynamic_file = congruent_offset(copied_file_end, dynamic_base);"
+    new = ("const std::uint64_t relro_file_end = relro_file + (relro_end - relro_start);\n"
+           "    const std::uint64_t dynamic_file = congruent_offset(relro_file_end, dynamic_base);")
+    if old not in text:
+        raise SystemExit("unexpected native writer dynamic layout; cannot place aligned RELRO")
+    text = text.replace(old, new, 1)
+
+    old = '''        copy_bytes(output, input.file_offset, input.data);
+    }
+    const std::uint64_t relro_file = got.file_offset;'''
+    new = '''        copy_bytes(output, input.file_offset, input.data);
+        if (relro_section(input.name))
+        {
+            copy_bytes(output, relro_file + input.address - relro_start, input.data);
+        }
+    }'''
+    if old not in text:
+        raise SystemExit("unexpected native writer copy loop; cannot relocate RELRO data")
+    text = text.replace(old, new, 1)
+    path.write_text(text)
+
 path = pathlib.Path("tooling/native/app-symbols.map")
 text = path.read_text()
 if "*;" not in text:
@@ -96,4 +126,4 @@ cp "$root"/app/sce_sys/param-games.json sce_sys/param.json
 mkdir -p assets
 
 echo "native-app prepared at $app"
-echo "daemon ELF goes to $app/assets/yapvoice-daemon.elf before make packages"
+echo "yapvoice-daemon.elf is a separate payload and is not bundled into the app"

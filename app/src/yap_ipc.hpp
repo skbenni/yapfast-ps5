@@ -46,7 +46,6 @@ class Client
 
   private:
     void connect_if_needed();
-    void launch_daemon();
     void send_line(const std::string &line);
     void pump_commands();
     void pump_receive();
@@ -56,7 +55,6 @@ class Client
     int fd_ = -1;
     unsigned int seq_ = 1;
     unsigned long long last_attempt_ = 0;
-    unsigned long long last_launch_ = 0;
     std::string partial_;
     std::vector<std::string> pending_;
     std::vector<Participant> incoming_;
