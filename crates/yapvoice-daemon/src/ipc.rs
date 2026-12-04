@@ -199,6 +199,7 @@ fn run(
                 Err(_) => Err("voice backend poisoned".into()),
             };
             shared.set(CallState::Idle);
+            let _ = events.send(VoiceEvent::State(CallState::Idle));
             match left {
                 Ok(()) => {
                     log_msg("left the call");
@@ -237,4 +238,3 @@ fn run(
         other => vec![Line::error(seq, "unknown", &format!("unknown verb {other}"))],
     }
 }
-
