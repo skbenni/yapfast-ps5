@@ -169,9 +169,13 @@ fn run(
             let shared = shared.clone();
             let dir = config.dir.clone();
             tokio::spawn(async move {
-                if let Err(error) = crate::discord_text::link(shared.clone(), dir).await {
-                    crate::notify("Yapfast Discord", &error);
-                    shared.publish("auth_error", &[error]);
+                match crate::discord_text::link(shared.clone(), dir).await {
+                    Ok(()) => crate::log_msg("auth: link completed"),
+                    Err(error) => {
+                        crate::log_msg(&format!("auth: link failed: {error}"));
+                        crate::notify("Yapfast Discord", &error);
+                        shared.publish("auth_error", &[error]);
+                    }
                 }
             });
             vec![Line::reply(seq, true)]
