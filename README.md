@@ -44,12 +44,12 @@ Why this split solves the requirement:
 | Call keeps running when the app closes | Host-tested against the real daemon (`call_survives_app_disconnect`) |
 | Games shelf metadata (`app/sce_sys/param-games.json`) | Used by the CI package (category 0, badge 1) |
 | **Real Discord voice backend** | **Not linked yet** (mock only) - see below |
-| Text chat | UI shell present; actual messages need a Discord text backend |
+| Discord text client | QR login, server/channel list, history and message sending through the daemon |
 
 **Read this before expecting a working call:** the daemon currently runs a mock
-voice backend. The UI has Chat and Voice views, but the Discord account, server,
-channel and text-message backend is not linked. Screen capture and Discord Go
-Live are also not implemented. The real voice engine is a later milestone.
+voice backend. Text chat uses Discord's HTTP API after QR login; incoming voice
+calls and the real Discord voice engine are not linked. Screen capture and
+Discord Go Live are also not implemented.
 
 ## Requirement check
 
@@ -59,6 +59,7 @@ Live are also not implemented. The real voice engine is a later milestone.
 | App in the Games row | `param-games.json` category 0 / badge 1 | Packaged in CI |
 | PS5 UI, controller navigation | `app/src/main.cpp`: D-pad pane navigation, L1/R1 Chat/Voice pages, Cross/Square/Circle/Triangle, on-screen ID keyboard | CI `make app` |
 | Join a call | `JOIN LAST` and `JOIN BY ID`; daemon `join` command | Host integration test `joins_and_leaves_a_call` |
+| Browse and send text messages | QR-linked Discord text API through the daemon | REST-backed server/channel/history/send commands; hardware pending |
 | Call moves to the payload and survives closing the app | The daemon is a separate process started by elfldr, not a child of the title; only TCP 17777 links them | Host test `call_survives_app_disconnect` joins, closes the app socket, reconnects and still sees the call |
 | Voice audio itself | **Not yet**: `voice/discord.rs` is a stub, `voice/mock.rs` is active | Needs the milestone-2 port |
 
@@ -121,6 +122,9 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
    needed.
 4. Start the app. It connects to `127.0.0.1:17777` when the daemon is running;
    otherwise it opens with the daemon offline.
+5. In the server rail, choose **LINK DISCORD**, scan the QR code with the
+   Discord mobile app, then select a server and text channel. The daemon keeps
+   the linked session in `/data/yapfast/discord-token` with owner-only access.
 
 The CI package uses the Games category. The app does not upload or start the
 daemon itself. The Media-category metadata remains in
@@ -137,7 +141,8 @@ ShadowMountPlus registers and launches the native app.
   an optional name (L1/R1 changes field, Square backspace, Options joins).
 - Square mutes, Circle leaves and Triangle joins the last voice channel.
 - Guild and channel IDs are available in Discord's channel link.
-- The Chat view currently reports that no Discord text session is linked.
+- In Chat, Options opens the message keyboard; the daemon sends the message and
+  polls the open channel for updates. New messages trigger a PS5 notification.
 - The daemon remembers the last guild/channel (`/data/yapfast/config.txt`).
   Pick the channel once in Discord, then JOIN LAST works from then on.
 - Calls persist when the app closes; the daemon keeps the voice connection.

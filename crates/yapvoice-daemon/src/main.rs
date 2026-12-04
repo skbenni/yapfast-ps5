@@ -1,4 +1,6 @@
 mod config;
+#[cfg(feature = "discord-text")]
+mod discord_text;
 mod ipc;
 mod state;
 mod voice;
@@ -53,6 +55,8 @@ fn main() {
     };
 
     runtime.block_on(async {
+        #[cfg(feature = "discord-text")]
+        discord_text::start_notification_poller(shared.clone());
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -115,12 +119,12 @@ pub fn log_msg(message: &str) {
 }
 
 #[cfg(feature = "ps5")]
-fn notify(title: &str, body: &str) {
+pub(crate) fn notify(title: &str, body: &str) {
     let _ = ps5::Toast::new(title).sub(body).send();
 }
 
 #[cfg(not(feature = "ps5"))]
-fn notify(_title: &str, _body: &str) {}
+pub(crate) fn notify(_title: &str, _body: &str) {}
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {

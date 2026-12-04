@@ -292,7 +292,52 @@ void Client::handle_line(const std::string &line)
         return;
     }
     const std::string &verb = tokens[2];
-    if (verb == "state" && tokens.size() >= 9)
+    if (verb == "auth_qr" && tokens.size() >= 4)
+    {
+        snapshot_.qr_width = static_cast<unsigned>(std::strtoul(tokens[3].c_str(), nullptr, 10));
+        snapshot_.qr_bits = tokens.size() > 4 ? unescape(tokens[4]) : std::string{};
+    }
+    else if (verb == "auth_status" && tokens.size() >= 4)
+    {
+        snapshot_.auth_status = unescape(tokens[3]);
+        snapshot_.discord_linked = snapshot_.auth_status == "LINKED";
+        if (snapshot_.discord_linked)
+        {
+            request_guilds();
+        }
+    }
+    else if ((verb == "auth_error" || verb == "text_error") && tokens.size() >= 4)
+    {
+        snapshot_.last_error = unescape(tokens[3]);
+    }
+    else if (verb == "guilds_begin")
+    {
+        snapshot_.guilds.clear();
+        snapshot_.discord_linked = true;
+    }
+    else if (verb == "guild" && tokens.size() >= 5)
+    {
+        snapshot_.guilds.push_back({unescape(tokens[3]), unescape(tokens[4])});
+    }
+    else if (verb == "channels_begin")
+    {
+        snapshot_.channels.clear();
+    }
+    else if (verb == "channel" && tokens.size() >= 6)
+    {
+        snapshot_.channels.push_back(
+            {unescape(tokens[3]), unescape(tokens[4]), tokens[5] == "voice"});
+    }
+    else if (verb == "messages_begin")
+    {
+        snapshot_.messages.clear();
+    }
+    else if (verb == "message" && tokens.size() >= 7)
+    {
+        snapshot_.messages.push_back(
+            {unescape(tokens[3]), unescape(tokens[4]), unescape(tokens[5]), unescape(tokens[6])});
+    }
+    else if (verb == "state" && tokens.size() >= 9)
     {
         snapshot_.state = tokens[3];
         snapshot_.guild = std::strtoull(tokens[4].c_str(), nullptr, 10);
@@ -387,5 +432,31 @@ void Client::set_volume(unsigned long long user, int volume)
 {
     pending_.push_back("C " + std::to_string(seq_++) + " volume " + std::to_string(user) + " " +
                        std::to_string(volume));
+}
+
+void Client::link_discord()
+{
+    pending_.push_back("C " + std::to_string(seq_++) + " auth_start");
+}
+
+void Client::request_guilds()
+{
+    pending_.push_back("C " + std::to_string(seq_++) + " guilds");
+}
+
+void Client::request_channels(const std::string &guild)
+{
+    pending_.push_back("C " + std::to_string(seq_++) + " channels " + escape(guild));
+}
+
+void Client::request_messages(const std::string &channel)
+{
+    pending_.push_back("C " + std::to_string(seq_++) + " history " + escape(channel));
+}
+
+void Client::send_message(const std::string &channel, const std::string &content)
+{
+    pending_.push_back("C " + std::to_string(seq_++) + " message " + escape(channel) + " " +
+                       escape(content));
 }
 } // namespace yap
