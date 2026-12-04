@@ -10,6 +10,8 @@
 #include "yap_ipc.hpp"
 #include "yap_pad.hpp"
 
+extern "C" void yapfast_notify(const char *message) noexcept;
+
 namespace
 {
 using ps5::demo::Canvas;
@@ -475,6 +477,7 @@ void draw_scene(Canvas &canvas) noexcept
 
 int main()
 {
+    yapfast_notify("Yapfast app entered main");
     g_pad.open();
     static yap::Client client;
     g_client = &client;
