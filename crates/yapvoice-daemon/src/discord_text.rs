@@ -402,12 +402,13 @@ async fn solve_login(
     heartbeat: &mut tokio::time::Interval,
 ) -> Result<String, String> {
     const TRIES: usize = 3;
+    let mut ticket = ticket.to_owned();
     let mut solved: Option<(Captcha, String)> = None;
     for tries in 0..=TRIES {
         let answer = solved
             .as_ref()
             .map(|(captcha, solution)| (captcha, solution.as_str()));
-        match remote_auth_login(ticket, answer).await {
+        match remote_auth_login(&ticket, answer).await {
             Ok(token) => return Ok(token),
             Err(LoginError::Failed(message)) => return Err(message),
             Err(LoginError::Captcha(captcha)) => {
@@ -431,6 +432,30 @@ async fn solve_login(
                                 .map_err(|_| "Discord login connection ended".to_owned())?;
                         }
                         message = socket.next() => match message {
+                            Some(Ok(Message::Text(text))) => {
+                                let value: Value =
+                                    serde_json::from_str(&text).unwrap_or(Value::Null);
+                                let op = value["op"].as_str().unwrap_or_default();
+                                log_msg(&format!("auth: gateway op {op} during captcha"));
+                                match op {
+                                    "pending_finish" => {
+                                        let encrypted = value["encrypted_token"]
+                                            .as_str()
+                                            .ok_or_else(|| {
+                                                "Discord returned an invalid login".to_owned()
+                                            })?;
+                                        return Ok(encrypted.to_owned());
+                                    }
+                                    "pending_login" => {
+                                        if let Some(next) = value["ticket"].as_str() {
+                                            log_msg("auth: Discord issued a new login ticket");
+                                            ticket = next.to_owned();
+                                        }
+                                    }
+                                    "cancel" => return Err("Discord login was cancelled".into()),
+                                    _ => {}
+                                }
+                            }
                             Some(Ok(Message::Close(_))) | None => {
                                 return Err("Discord QR code expired".into());
                             }
