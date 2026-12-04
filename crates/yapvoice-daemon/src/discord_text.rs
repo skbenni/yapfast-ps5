@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{
@@ -16,7 +16,11 @@ use base64::{
 use futures_util::{SinkExt, StreamExt};
 use qrcode::{Color as QrColor, QrCode};
 use reqwest::{Client, Method, StatusCode};
-use rsa::{pkcs8::EncodePublicKey, rand_core::OsRng, Oaep, RsaPrivateKey};
+use rsa::{
+    pkcs8::EncodePublicKey,
+    rand_core::{OsRng, RngCore},
+    Oaep, RsaPrivateKey,
+};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,12 +34,20 @@ use tokio_tungstenite::{
     Connector,
 };
 
-use crate::{notify, state::Shared};
+use crate::{
+    discord_captcha::{Captcha, Page},
+    notify,
+    state::Shared,
+};
 
 const API: &str = "https://discord.com/api/v9";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
-const USER_AGENT: &str = "Mozilla/5.0 (PlayStation 5; Yapfast) AppleWebKit/605.1.15";
+const CLIENT_BUILD_NUMBER: u64 = 637268;
+const LAUNCH_SIGNATURE_MASK: u128 = 0x0080_1010_0810_0800_2081_0040_0100_0800;
 const PAGE_SIZE: usize = 25;
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 static HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -43,6 +55,72 @@ static LAST_MESSAGE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static ACTIVE_CHANNEL: OnceLock<Mutex<Option<(PathBuf, String)>>> = OnceLock::new();
 static NOTIFIER_STARTED: AtomicBool = AtomicBool::new(false);
 static AUTH_BUSY: AtomicBool = AtomicBool::new(false);
+static CLIENT_LAUNCH_ID: OnceLock<String> = OnceLock::new();
+static LAUNCH_SIGNATURE: OnceLock<String> = OnceLock::new();
+static HEARTBEAT_SESSION: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+
+fn firefox_version() -> u64 {
+    const FIRST: u64 = 155;
+    const RELEASED: u64 = 1_788_220_800;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(RELEASED);
+    FIRST + now.saturating_sub(RELEASED) / 86_400 / 14 - 1
+}
+
+fn user_agent() -> &'static str {
+    static AGENT: OnceLock<String> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let version = firefox_version();
+        format!(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:{version}.0) Gecko/20100101 Firefox/{version}.0"
+        )
+    })
+}
+
+pub(crate) fn uuid(cleared: u128) -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let mut bits = u128::from_le_bytes(bytes);
+    bits = (bits & !(0xf << 76)) | (0x4 << 76);
+    bits = (bits & !(0x3 << 62)) | (0x2 << 62);
+    bits &= !cleared;
+    let hex = format!("{bits:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn launch_id() -> &'static str {
+    CLIENT_LAUNCH_ID.get_or_init(|| uuid(0))
+}
+
+fn launch_signature() -> &'static str {
+    LAUNCH_SIGNATURE.get_or_init(|| uuid(LAUNCH_SIGNATURE_MASK))
+}
+
+fn heartbeat_session_id() -> String {
+    const AGE: Duration = Duration::from_secs(30 * 60);
+    let mut session = HEARTBEAT_SESSION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if session
+        .as_ref()
+        .is_none_or(|(started, _)| started.elapsed() >= AGE)
+    {
+        *session = Some((std::time::Instant::now(), uuid(0)));
+    }
+    session
+        .as_ref()
+        .map(|(_, id)| id.clone())
+        .unwrap_or_default()
+}
 
 struct AuthGuard;
 
@@ -73,7 +151,7 @@ fn http_client() -> Result<Client, String> {
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
             .https_only(true)
-            .user_agent(USER_AGENT)
+            .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(15))
             .use_preconfigured_tls(tls_config()?.as_ref().clone())
             .build()
@@ -96,16 +174,24 @@ fn discord_token(dir: &Path) -> Result<String, String> {
 fn super_properties() -> String {
     STANDARD.encode(
         json!({
-            "os": "PlayStation 5",
-            "browser": "Yapfast",
+            "os": "Linux",
+            "browser": "Firefox",
             "device": "",
             "system_locale": "en-US",
-            "browser_user_agent": USER_AGENT,
-            "browser_version": "1.0",
-            "os_version": "13.60",
+            "has_client_mods": false,
+            "browser_user_agent": user_agent(),
+            "browser_version": format!("{}.0", firefox_version()),
+            "os_version": "",
+            "referrer": "",
+            "referring_domain": "",
+            "referrer_current": "",
+            "referring_domain_current": "",
             "release_channel": "stable",
-            "client_build_number": 637268,
-            "client_event_source": null
+            "client_build_number": CLIENT_BUILD_NUMBER,
+            "client_event_source": null,
+            "client_launch_id": launch_id(),
+            "launch_signature": launch_signature(),
+            "client_heartbeat_session_id": heartbeat_session_id()
         })
         .to_string(),
     )
@@ -113,6 +199,18 @@ fn super_properties() -> String {
 
 fn publish(shared: &Shared, verb: &str, args: &[String]) {
     shared.publish(verb, args);
+}
+
+fn publish_qr(shared: &Shared, url: &str) -> Result<(), String> {
+    let qr = QrCode::new(url.as_bytes()).map_err(|_| "Could not create QR code".to_owned())?;
+    let width = qr.width();
+    let bits: String = qr
+        .to_colors()
+        .iter()
+        .map(|color| if *color == QrColor::Dark { '1' } else { '0' })
+        .collect();
+    publish(shared, "auth_qr", &[width.to_string(), bits]);
+    Ok(())
 }
 
 fn encrypted_bytes(key: &RsaPrivateKey, value: &Value) -> Result<Vec<u8>, String> {
@@ -158,9 +256,11 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     let mut request = REMOTE_AUTH
         .into_client_request()
         .map_err(|_| "Could not prepare Discord login connection".to_owned())?;
-    request
-        .headers_mut()
-        .insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
+    request.headers_mut().insert(
+        header::USER_AGENT,
+        HeaderValue::from_str(user_agent())
+            .map_err(|_| "Could not prepare Discord login connection".to_owned())?,
+    );
     request.headers_mut().insert(
         header::ORIGIN,
         HeaderValue::from_static("https://discord.com"),
@@ -219,15 +319,7 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a QR code".to_owned())?;
                 let url = format!("https://discord.com/ra/{fingerprint}");
-                let qr = QrCode::new(url.as_bytes())
-                    .map_err(|_| "Could not create Discord QR code".to_owned())?;
-                let width = qr.width();
-                let bits: String = qr
-                    .to_colors()
-                    .iter()
-                    .map(|color| if *color == QrColor::Dark { '1' } else { '0' })
-                    .collect();
-                publish(&shared, "auth_qr", &[width.to_string(), bits]);
+                publish_qr(&shared, &url)?;
                 publish(&shared, "auth_status", &["SCAN WITH DISCORD MOBILE".into()]);
                 notify("Yapfast", "Scan the QR code to link Discord");
             }
@@ -241,7 +333,7 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                 let ticket = message["ticket"]
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a login ticket".to_owned())?;
-                let encrypted = remote_auth_login(ticket).await?;
+                let encrypted = solve_login(ticket, &shared, &mut socket, &mut heartbeat).await?;
                 let token = String::from_utf8(encrypted_bytes(&key, &Value::String(encrypted))?)
                     .map_err(|_| "Discord returned an invalid login".to_owned())?;
                 if token.is_empty() || token.chars().any(char::is_whitespace) {
@@ -293,31 +385,112 @@ pub(crate) fn start_notification_poller(shared: Arc<Shared>) {
     });
 }
 
-async fn remote_auth_login(ticket: &str) -> Result<String, String> {
-    let response = http_client()?
+enum LoginError {
+    Captcha(Captcha),
+    Failed(String),
+}
+
+async fn solve_login(
+    ticket: &str,
+    shared: &Shared,
+    socket: &mut Socket,
+    heartbeat: &mut tokio::time::Interval,
+) -> Result<String, String> {
+    const TRIES: usize = 3;
+    let mut solved: Option<(Captcha, String)> = None;
+    for tries in 0..=TRIES {
+        let answer = solved
+            .as_ref()
+            .map(|(captcha, solution)| (captcha, solution.as_str()));
+        match remote_auth_login(ticket, answer).await {
+            Ok(token) => return Ok(token),
+            Err(LoginError::Failed(message)) => return Err(message),
+            Err(LoginError::Captcha(captcha)) => {
+                if tries == TRIES {
+                    return Err("Discord did not accept the captcha. Try again.".into());
+                }
+                let page = Page::serve(&captcha).await?;
+                publish_qr(shared, &page.url)?;
+                publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
+                notify("Yapfast", "Solve the Discord captcha on your phone");
+                let solution = page.solution();
+                tokio::pin!(solution);
+                let solution = loop {
+                    tokio::select! {
+                        solution = &mut solution => break solution?,
+                        _ = heartbeat.tick() => {
+                            socket
+                                .send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
+                                .await
+                                .map_err(|_| "Discord login connection ended".to_owned())?;
+                        }
+                        message = socket.next() => match message {
+                            Some(Ok(Message::Close(_))) | None => {
+                                return Err("Discord QR code expired".into());
+                            }
+                            Some(Err(_)) => {
+                                return Err("Discord login connection ended".into());
+                            }
+                            _ => {}
+                        },
+                    }
+                };
+                publish(shared, "auth_qr", &["0".into(), String::new()]);
+                publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
+                solved = Some((captcha, solution));
+            }
+        }
+    }
+    unreachable!("the last captcha returns")
+}
+
+async fn remote_auth_login(
+    ticket: &str,
+    solved: Option<(&Captcha, &str)>,
+) -> Result<String, LoginError> {
+    let mut request = http_client()
+        .map_err(LoginError::Failed)?
         .post(format!("{API}/users/@me/remote-auth/login"))
         .header("X-Super-Properties", super_properties())
         .header("X-Discord-Locale", "en-US")
+        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .header(header::ORIGIN, "https://discord.com")
-        .json(&json!({"ticket": ticket}))
+        .json(&json!({"ticket": ticket}));
+    if let Some((captcha, solution)) = solved {
+        for (name, value) in captcha.headers(solution) {
+            request = request.header(name, value);
+        }
+    }
+    let response = request
         .send()
         .await
-        .map_err(|_| "Could not exchange Discord login ticket".to_owned())?;
+        .map_err(|_| LoginError::Failed("Could not exchange Discord login ticket".to_owned()))?;
     let status = response.status();
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|_| "Discord returned an unreadable login response".to_owned())?;
+    let text = response.text().await.unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if !status.is_success() {
-        return Err(format!(
-            "Discord login was refused (HTTP {})",
+        if let Some(captcha) = Captcha::from_body(&value) {
+            return Err(LoginError::Captcha(captcha));
+        }
+        let message = value["message"]
+            .as_str()
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| {
+                if text.is_empty() {
+                    "no details"
+                } else {
+                    text.as_str()
+                }
+            });
+        return Err(LoginError::Failed(format!(
+            "Discord login was refused: {message} (HTTP {})",
             status.as_u16()
-        ));
+        )));
     }
     value["encrypted_token"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| "Discord did not return a login token".to_owned())
+        .ok_or_else(|| LoginError::Failed("Discord did not return a login token".to_owned()))
 }
 
 pub async fn guilds(dir: &Path, shared: &Shared) -> Result<(), String> {
