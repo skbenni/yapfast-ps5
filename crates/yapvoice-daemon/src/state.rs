@@ -162,6 +162,12 @@ impl Shared {
         let _ = self.events.send(line);
     }
 
+    #[allow(dead_code)]
+    pub fn publish(&self, verb: &str, args: &[String]) {
+        let encoded = args.iter().map(|value| escape(value)).collect::<Vec<_>>();
+        self.emit(Line::event(verb, &encoded));
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|poison| poison.into_inner())
     }

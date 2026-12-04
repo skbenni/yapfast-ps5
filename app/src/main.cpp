@@ -1,5 +1,6 @@
 #include "demo_renderer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -38,7 +39,6 @@ constexpr Color kBlue = color(88, 101, 242);
 
 const char *kButtons[] = {"JOIN LAST", "JOIN BY ID", "LEAVE", "MUTE", "DEAFEN"};
 const char *kRows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM._#"};
-const char *kActions[] = {"SPACE", "BACK", "CLEAR", "CANCEL", "JOIN"};
 const unsigned kActionWidths[] = {240, 240, 240, 240, 320};
 
 enum class Screen
@@ -50,16 +50,28 @@ enum class Screen
 enum class Page
 {
     Chat,
-    Voice
+    Voice,
+    Link
+};
+
+enum class KeyboardMode
+{
+    VoiceIds,
+    Message
 };
 
 yap::Client *g_client = nullptr;
 yap::Pad g_pad;
 Screen g_screen = Screen::Main;
 Page g_page = Page::Chat;
+KeyboardMode g_keyboard_mode = KeyboardMode::VoiceIds;
 int g_focus = 1;
 int g_server_row = 0;
 int g_channel_row = 0;
+std::string g_selected_server;
+std::string g_selected_text_channel;
+std::string g_chat_draft;
+unsigned long long g_last_history_request = 0;
 int g_selected = 0;
 int g_field = 0;
 int g_row = 0;
@@ -111,17 +123,46 @@ std::string active_channel_name(const yap::Snapshot &state)
     return "VOICE CHANNEL";
 }
 
+const yap::Guild *selected_server(const yap::Snapshot &state)
+{
+    for (const yap::Guild &guild : state.guilds)
+    {
+        if (guild.id == g_selected_server)
+        {
+            return &guild;
+        }
+    }
+    return nullptr;
+}
+
+const yap::Channel *selected_channel(const yap::Snapshot &state)
+{
+    for (const yap::Channel &channel : state.channels)
+    {
+        if (channel.id == g_selected_text_channel)
+        {
+            return &channel;
+        }
+    }
+    return nullptr;
+}
+
 void draw_header(Canvas &canvas, const yap::Snapshot &state)
 {
     canvas.rectangle(420, 0, 1500, 128, kSidebar);
     canvas.text(430, 28, "YAPFAST", 6, kText);
-    canvas.text(432, 82, g_page == Page::Chat ? "TEXT CHAT" : "VOICE CHANNEL", 3, kDim);
+    const char *page = g_page == Page::Chat ? "DISCORD CHAT"
+                       : g_page == Page::Voice ? "VOICE CHANNEL"
+                                               : "LINK DISCORD";
+    canvas.text(432, 82, page, 3, kDim);
 
-    const bool linked = state.linked;
+    const bool linked = state.discord_linked || state.linked;
+    const char *status = state.discord_linked ? "DISCORD LINKED"
+                         : state.linked ? "VOICE SERVICE ONLINE"
+                                        : "DISCORD NOT LINKED";
     canvas.rectangle(1460, 35, 400, 58, linked ? color(20, 60, 45) : color(60, 30, 30));
     canvas.circle(1495, 64, 10, linked ? kAccent : kRed);
-    canvas.text(1520, 52, linked ? "VOICE SERVICE ONLINE" : "VOICE SERVICE OFFLINE", 2,
-                linked ? kAccent : kRed);
+    canvas.text(1520, 52, status, 2, linked ? kAccent : kRed);
 }
 
 void draw_server_rail(Canvas &canvas, const yap::Snapshot &state)
@@ -131,25 +172,23 @@ void draw_server_rail(Canvas &canvas, const yap::Snapshot &state)
     canvas.text(37, 36, "Y", 4, kText);
     canvas.rectangle(24, 94, 42, 4, kPanelBright);
 
-    const std::string current_guild = guild_id(state);
-    const Color guild_fill = g_focus == 0 && g_server_row == 0 ? kAccent : kPanelBright;
-    canvas.circle(45, 148, 30, guild_fill);
-    if (current_guild.empty())
+    const std::size_t count = std::min<std::size_t>(state.guilds.size(), 9);
+    for (std::size_t index = 0; index < count; ++index)
     {
-        canvas.text(35, 139, "S", 3, g_focus == 0 && g_server_row == 0 ? kBackground : kText);
-    }
-    else
-    {
-        const std::string marker = current_guild.size() > 2
-                                       ? current_guild.substr(current_guild.size() - 2)
-                                       : current_guild;
-        canvas.text(33, 139, marker, 2, g_focus == 0 && g_server_row == 0 ? kBackground : kText);
+        const unsigned y = 144 + static_cast<unsigned>(index) * 72;
+        const bool selected = g_focus == 0 && g_server_row == static_cast<int>(index);
+        canvas.circle(45, y, 29, selected ? kAccent : kPanelBright);
+        const std::string initial = state.guilds[index].name.empty()
+                                        ? "S"
+                                        : uppercase(state.guilds[index].name.substr(0, 1));
+        canvas.text(36, y - 9, initial.c_str(), 3, selected ? kBackground : kText);
     }
 
-    const Color add_fill = g_focus == 0 && g_server_row == 1 ? kAccent : kPanel;
-    canvas.circle(45, 226, 29, add_fill);
-    canvas.rectangle(31, 224, 28, 4, g_focus == 0 && g_server_row == 1 ? kBackground : kAccent);
-    canvas.rectangle(43, 212, 4, 28, g_focus == 0 && g_server_row == 1 ? kBackground : kAccent);
+    const unsigned add_y = 144 + static_cast<unsigned>(count) * 72;
+    const bool add_selected = g_focus == 0 && g_server_row == static_cast<int>(count);
+    canvas.circle(45, add_y, 29, add_selected ? kAccent : kPanel);
+    canvas.rectangle(31, add_y - 2, 28, 4, add_selected ? kBackground : kAccent);
+    canvas.rectangle(43, add_y - 14, 4, 28, add_selected ? kBackground : kAccent);
 }
 
 void draw_call(Canvas &canvas, const yap::Snapshot &state)
@@ -282,65 +321,133 @@ void draw_channel_sidebar(Canvas &canvas, const yap::Snapshot &state)
     canvas.text(120, 32, "YAPFAST", 4, kText);
     canvas.text(120, 88, "SERVERS", 2, kDim);
 
-    const std::string id = guild_id(state);
-    const bool has_server = !id.empty();
-    const bool server_selected = g_focus == 1 && g_server_row == 0;
-    canvas.rectangle(106, 116, 294, 64, server_selected ? kPanelBright : kSidebar);
-    canvas.circle(137, 148, 18, has_server ? kAccent : kDim);
-    canvas.text(170, 132, has_server ? "SERVER" : "ADD SERVER", 2,
-                server_selected ? kText : kDim);
-    if (has_server)
+    const yap::Guild *server = selected_server(state);
+    if (server == nullptr && !state.guilds.empty())
     {
-        const std::string suffix = id.size() > 6 ? id.substr(id.size() - 6) : id;
-        canvas.text(170, 153, suffix, 2, kDim);
+        server = &state.guilds.front();
+    }
+    const std::string server_name = server == nullptr ? "NO DISCORD SERVER" : uppercase(server->name);
+    canvas.text(120, 116, server_name.c_str(), 2, kText);
+
+    const bool link_selected = g_focus == 1 && !state.discord_linked;
+    canvas.rectangle(106, 148, 294, 52, link_selected ? kPanelBright : kSidebar);
+    canvas.rectangle(124, 170, 20, 4, link_selected ? kText : kAccent);
+    canvas.rectangle(132, 162, 4, 20, link_selected ? kText : kAccent);
+    canvas.text(160, 163, state.discord_linked ? "DISCORD LINKED" : "LINK DISCORD QR", 2,
+                link_selected ? kText : kDim);
+
+    canvas.rectangle(112, 218, 282, 3, kPanelBright);
+    canvas.text(120, 238, "CHANNELS", 2, kDim);
+
+    const std::size_t count = std::min<std::size_t>(state.channels.size(), 12);
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        const unsigned y = 270 + static_cast<unsigned>(index) * 48;
+        const bool selected = g_focus == 1 && g_channel_row == static_cast<int>(index);
+        canvas.rectangle(106, y, 294, 44, selected ? kPanelBright : kSidebar);
+        if (state.channels[index].voice)
+        {
+            canvas.circle(130, y + 22, 6, selected ? kAccent : kDim);
+        }
+        else
+        {
+            canvas.rectangle(124, y + 18, 12, 3, selected ? kAccent : kDim);
+        }
+        const std::string name = uppercase(state.channels[index].name);
+        canvas.text(152, y + 14, name.c_str(), 2, selected ? kText : kDim);
     }
 
-    const bool add_selected = g_focus == 1 && g_server_row == 1;
-    canvas.rectangle(106, 190, 294, 52, add_selected ? kPanelBright : kSidebar);
-    canvas.rectangle(124, 210, 20, 4, add_selected ? kText : kAccent);
-    canvas.rectangle(132, 202, 4, 20, add_selected ? kText : kAccent);
-    canvas.text(170, 205, "ADD SERVER BY ID", 2, add_selected ? kText : kDim);
-
-    canvas.rectangle(112, 265, 282, 3, kPanelBright);
-    canvas.text(120, 290, "TEXT CHANNELS", 2, kDim);
-    const bool chat_selected = g_focus == 1 && g_channel_row == 0;
-    canvas.rectangle(106, 320, 294, 64, chat_selected ? kPanelBright : kSidebar);
-    canvas.circle(137, 352, 4, chat_selected ? kAccent : kDim);
-    canvas.text(160, 342, "CHAT", 3, chat_selected ? kText : kDim);
-    canvas.text(160, 364, "NO TEXT SESSION", 2, kDim);
-
-    canvas.text(120, 430, "VOICE CHANNELS", 2, kDim);
-    const bool voice_selected = g_focus == 1 && g_channel_row == 1;
-    canvas.rectangle(106, 460, 294, 64, voice_selected ? kPanelBright : kSidebar);
-    canvas.circle(137, 492, 7, voice_selected ? kAccent : kDim);
-    const std::string channel = active_channel_name(state);
-    canvas.text(160, 477, channel.c_str(), 2, voice_selected ? kText : kDim);
-    canvas.text(160, 499, state.linked ? "DAEMON READY" : "DAEMON OFFLINE", 2,
-                state.linked ? kAccent : kDim);
-
-    const bool channel_setup_selected = g_focus == 1 && g_channel_row == 2;
-    canvas.rectangle(106, 540, 294, 52, channel_setup_selected ? kPanelBright : kSidebar);
-    canvas.text(122, 558, "ADD CHANNEL BY ID", 2,
-                channel_setup_selected ? kText : kDim);
+    const int add_row = static_cast<int>(count);
+    const bool add_selected = g_focus == 1 && g_channel_row == add_row;
+    const unsigned add_y = 270 + static_cast<unsigned>(count) * 48;
+    canvas.rectangle(106, add_y, 294, 44, add_selected ? kPanelBright : kSidebar);
+    canvas.text(124, add_y + 14, state.discord_linked ? "ADD BY ID" : "LINK DISCORD", 2,
+                add_selected ? kText : kDim);
 }
 
 void draw_chat_view(Canvas &canvas, const yap::Snapshot &state)
 {
     canvas.rectangle(420, 128, 1080, 792, kChat);
     canvas.rectangle(420, 128, 1080, 72, kPanel);
-    canvas.text(458, 150, "GENERAL CHAT", 4, kText);
-    canvas.text(1240, 158, state.linked ? "VOICE LINKED" : "OFFLINE", 2,
-                state.linked ? kAccent : kDim);
-
-    canvas.rectangle(470, 300, 980, 350, kPanel);
-    canvas.circle(960, 390, 30, kBlue);
-    canvas.text(950, 380, "Y", 4, kText);
-    canvas.text(650, 460, "TEXT CHAT IS NOT CONNECTED", 4, kText);
-    canvas.text(610, 510, "THE DAEMON CURRENTLY PROVIDES VOICE STATE ONLY", 2, kDim);
-    canvas.text(690, 555, "NO SERVER MESSAGES ARE AVAILABLE", 2, kDim);
-
+    const yap::Channel *channel = selected_channel(state);
+    const std::string title = channel == nullptr ? "SELECT A TEXT CHANNEL" : uppercase(channel->name);
+    canvas.text(458, 150, title.c_str(), 3, kText);
+    if (!state.discord_linked)
+    {
+        canvas.rectangle(470, 300, 980, 350, kPanel);
+        canvas.circle(960, 390, 30, kBlue);
+        canvas.text(950, 380, "Y", 4, kText);
+        canvas.text(690, 460, "LINK DISCORD TO LOAD SERVERS", 3, kText);
+        canvas.text(640, 510, "SELECT ADD SERVER AND SCAN THE QR CODE", 2, kDim);
+    }
+    else if (g_selected_text_channel.empty())
+    {
+        canvas.text(720, 480, "SELECT A CHANNEL", 4, kDim);
+    }
+    else if (state.messages.empty())
+    {
+        canvas.text(740, 480, "NO MESSAGES YET", 4, kDim);
+    }
+    else
+    {
+        unsigned y = 220;
+        const std::size_t first = state.messages.size() > 8 ? state.messages.size() - 8 : 0;
+        for (std::size_t index = first; index < state.messages.size(); ++index)
+        {
+            const yap::ChatMessage &message = state.messages[index];
+            canvas.circle(474, y + 12, 10, index % 2 == 0 ? kBlue : kAccent);
+            const std::string author = uppercase(message.author);
+            canvas.text(500, y, author.c_str(), 2, kAccent);
+            std::string content = uppercase(message.content);
+            if (content.size() > 74)
+            {
+                content.resize(74);
+            }
+            canvas.text(500, y + 24, content.c_str(), 2, kText);
+            y += 72;
+        }
+    }
     canvas.rectangle(450, 830, 1020, 62, kPanelBright);
-    canvas.text(480, 851, "MESSAGE COMPOSER NEEDS A DISCORD TEXT BACKEND", 2, kDim);
+    const std::string composer = state.discord_linked && !g_selected_text_channel.empty()
+                                     ? (g_chat_draft.empty() ? "OPTIONS TO WRITE A MESSAGE"
+                                                             : uppercase(g_chat_draft))
+                                     : "LINK DISCORD AND SELECT A TEXT CHANNEL";
+    canvas.text(480, 851, composer.c_str(), 2, kDim);
+}
+
+void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
+{
+    canvas.rectangle(420, 128, 1080, 792, kChat);
+    canvas.text(470, 170, "LINK DISCORD", 5, kText);
+    if (state.qr_width == 0 || state.qr_bits.size() < state.qr_width * state.qr_width)
+    {
+        canvas.text(500, 300, state.auth_status.empty() ? "PREPARING LOGIN" : uppercase(state.auth_status),
+                    3, kAmber);
+        canvas.text(500, 360, "USE YOUR DISCORD MOBILE APP TO SCAN THE QR", 2, kDim);
+        return;
+    }
+
+    const unsigned module = state.qr_width < 48 ? 12 : 9;
+    const unsigned quiet = 4 * module;
+    const unsigned side = state.qr_width * module + quiet * 2;
+    const unsigned origin_x = 960 - side / 2;
+    const unsigned origin_y = 260;
+    canvas.rectangle(origin_x, origin_y, side, side, kText);
+    for (unsigned row = 0; row < state.qr_width; ++row)
+    {
+        for (unsigned column = 0; column < state.qr_width; ++column)
+        {
+            if (state.qr_bits[row * state.qr_width + column] == '1')
+            {
+                canvas.rectangle(origin_x + quiet + column * module,
+                                 origin_y + quiet + row * module, module, module, kBackground);
+            }
+        }
+    }
+    canvas.text(650, origin_y + side + 32,
+                state.auth_status.empty() ? "SCAN WITH DISCORD MOBILE" : uppercase(state.auth_status),
+                3, kAccent);
+    canvas.text(740, origin_y + side + 80, "CIRCLE CANCELS", 2, kDim);
 }
 
 void draw_notice(Canvas &canvas, const yap::Snapshot &state)
@@ -357,6 +464,17 @@ void draw_notice(Canvas &canvas, const yap::Snapshot &state)
 
 void type_char(char value)
 {
+    if (g_keyboard_mode == KeyboardMode::Message)
+    {
+        const bool allowed = std::isalnum(static_cast<unsigned char>(value)) != 0 ||
+                             std::strchr(" .,!?'_-@#:/", value) != nullptr;
+        if (allowed && g_chat_draft.size() < 1800)
+        {
+            g_chat_draft.push_back(value);
+        }
+        return;
+    }
+
     std::string &field = g_fields[g_field];
     if (g_field < 2)
     {
@@ -382,6 +500,14 @@ void type_char(char value)
 
 void pop_char()
 {
+    if (g_keyboard_mode == KeyboardMode::Message)
+    {
+        if (!g_chat_draft.empty())
+        {
+            g_chat_draft.pop_back();
+        }
+        return;
+    }
     if (!g_fields[g_field].empty())
     {
         g_fields[g_field].pop_back();
@@ -400,32 +526,65 @@ void join_typed(yap::Client &client)
     client.join(guild, channel, g_fields[2].empty() ? "VOICE" : g_fields[2]);
     set_notice("JOIN REQUEST SENT TO THE PAYLOAD");
     g_screen = Screen::Main;
+    g_keyboard_mode = KeyboardMode::VoiceIds;
     g_page = Page::Voice;
     g_focus = 2;
     g_selected = 0;
 }
 
+void send_typed_message(yap::Client &client)
+{
+    if (g_selected_text_channel.empty() || g_chat_draft.empty())
+    {
+        set_notice("SELECT A TEXT CHANNEL AND WRITE A MESSAGE");
+        return;
+    }
+    client.send_message(g_selected_text_channel, g_chat_draft);
+    g_chat_draft.clear();
+    g_keyboard_mode = KeyboardMode::VoiceIds;
+    g_screen = Screen::Main;
+    g_page = Page::Chat;
+    set_notice("SENDING MESSAGE TO DISCORD");
+}
+
 void draw_keyboard(Canvas &canvas)
 {
+    const bool message = g_keyboard_mode == KeyboardMode::Message;
+    const char *actions[5] = {"SPACE", "BACK", "CLEAR", "CANCEL", message ? "SEND" : "JOIN"};
     canvas.clear(kBackground);
     canvas.rectangle(100, 220, 1720, 760, kPanel);
-    canvas.text(140, 246, "JOIN BY ID", 4, kText);
-    canvas.text(140, 300, "TYPE WITH THE STICK AND CROSS", 2, kDim);
+    canvas.text(140, 246, message ? "WRITE MESSAGE" : "JOIN BY ID", 4, kText);
+    canvas.text(140, 300, "TYPE WITH THE D PAD AND CROSS", 2, kDim);
 
-    const char *labels[3] = {"GUILD ID", "CHANNEL ID", "NAME (OPTIONAL)"};
-    for (int index = 0; index < 3; ++index)
+    if (message)
     {
-        const unsigned y = 330 + static_cast<unsigned>(index) * 64;
-        const bool selected = index == g_field;
-        canvas.rectangle(140, y, 1640, 54, selected ? kAccent : kPanelBright);
-        canvas.rectangle(144, y + 4, 1632, 46, color(20, 20, 26));
-        canvas.text(160, y + 12, labels[index], 3, selected ? kAccent : kDim);
-        std::string value = g_fields[index];
-        if (selected)
+        canvas.rectangle(140, 340, 1640, 82, kAccent);
+        canvas.rectangle(144, 344, 1632, 74, color(20, 20, 26));
+        std::string value = g_chat_draft;
+        if (value.size() > 96)
         {
-            value.push_back('_');
+            value = value.substr(value.size() - 96);
         }
-        canvas.text(560, y + 8, value.c_str(), 4, kText);
+        value.push_back('_');
+        canvas.text(160, 366, value.c_str(), 3, kText);
+    }
+    else
+    {
+        const char *labels[3] = {"GUILD ID", "CHANNEL ID", "NAME OPTIONAL"};
+        for (int index = 0; index < 3; ++index)
+        {
+            const unsigned y = 330 + static_cast<unsigned>(index) * 64;
+            const bool selected = index == g_field;
+            canvas.rectangle(140, y, 1640, 54, selected ? kAccent : kPanelBright);
+            canvas.rectangle(144, y + 4, 1632, 46, color(20, 20, 26));
+            canvas.text(160, y + 12, labels[index], 3, selected ? kAccent : kDim);
+            std::string value = g_fields[index];
+            if (selected)
+            {
+                value.push_back('_');
+            }
+            canvas.text(560, y + 8, value.c_str(), 4, kText);
+        }
     }
 
     for (int row = 0; row < 4; ++row)
@@ -447,11 +606,12 @@ void draw_keyboard(Canvas &canvas)
         const bool selected = g_row == 4 && g_col == index;
         const unsigned width = kActionWidths[index];
         canvas.rectangle(x, 900, width, 52, selected ? kAccent : kPanelBright);
-        canvas.text(x + 24, 912, kActions[index], 3, selected ? kBackground : kText);
+        canvas.text(x + 24, 912, actions[index], 3, selected ? kBackground : kText);
         x += width + 20;
     }
 
-    canvas.text(140, 966, "L1/R1 FIELD   STICK MOVE   CROSS TYPE   SQUARE BACK   OPTIONS JOIN   CIRCLE CLOSE",
+    canvas.text(140, 966, message ? "CROSS TYPE   SQUARE BACK   OPTIONS SEND   CIRCLE CANCEL"
+                                   : "L1/R1 FIELD   CROSS TYPE   SQUARE BACK   OPTIONS JOIN   CIRCLE CLOSE",
                 2, kDim);
 }
 
@@ -463,6 +623,7 @@ void activate(int index, yap::Client &client, const yap::Snapshot &state)
         client.join_last();
         break;
     case 1:
+        g_keyboard_mode = KeyboardMode::VoiceIds;
         g_screen = Screen::Keyboard;
         g_row = 0;
         g_col = 0;
@@ -483,6 +644,19 @@ void activate(int index, yap::Client &client, const yap::Snapshot &state)
 
 void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Snapshot &state)
 {
+    if (g_page == Page::Link)
+    {
+        if (edges.circle)
+        {
+            g_page = Page::Chat;
+        }
+        if (edges.cross && state.qr_width == 0)
+        {
+            client.link_discord();
+        }
+        return;
+    }
+
     if (edges.l1)
     {
         g_page = Page::Voice;
@@ -506,11 +680,13 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
         const int direction = edges.down ? 1 : -1;
         if (g_focus == 0)
         {
-            g_server_row = (g_server_row + direction + 2) % 2;
+            const int rows = static_cast<int>(std::min<std::size_t>(state.guilds.size(), 9)) + 1;
+            g_server_row = (g_server_row + direction + rows) % rows;
         }
         else if (g_focus == 1)
         {
-            g_channel_row = (g_channel_row + direction + 3) % 3;
+            const int rows = static_cast<int>(std::min<std::size_t>(state.channels.size(), 12)) + 1;
+            g_channel_row = (g_channel_row + direction + rows) % rows;
         }
         else if (g_focus == 2 && g_page == Page::Voice)
         {
@@ -521,30 +697,65 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
     {
         if (g_focus == 0)
         {
-            if (g_server_row == 1 || guild_id(state).empty())
+            const std::size_t count = std::min<std::size_t>(state.guilds.size(), 9);
+            if (static_cast<std::size_t>(g_server_row) < count)
             {
-                g_screen = Screen::Keyboard;
-                g_field = 0;
+                g_selected_server = state.guilds[static_cast<std::size_t>(g_server_row)].id;
+                g_selected_text_channel.clear();
+                g_channel_row = 0;
+                client.request_channels(g_selected_server);
+            }
+            else if (!state.discord_linked)
+            {
+                g_page = Page::Link;
+                client.link_discord();
             }
             else
             {
-                set_notice("SERVER SELECTED");
+                client.request_guilds();
+                set_notice("REFRESHING SERVERS");
             }
         }
         else if (g_focus == 1)
         {
-            if (g_channel_row == 0)
+            const std::size_t count = std::min<std::size_t>(state.channels.size(), 12);
+            if (!state.discord_linked && count == 0)
             {
-                g_page = Page::Chat;
+                g_page = Page::Link;
+                client.link_discord();
             }
-            else if (g_channel_row == 1)
+            else if (static_cast<std::size_t>(g_channel_row) < count)
             {
-                g_page = Page::Voice;
-                client.join_last();
-                set_notice("JOIN LAST REQUEST SENT");
+                const yap::Channel &channel = state.channels[static_cast<std::size_t>(g_channel_row)];
+                if (channel.voice)
+                {
+                    const std::string guild = !g_selected_server.empty() ? g_selected_server
+                                                                          : guild_id(state);
+                    const unsigned long long guild_number = std::strtoull(guild.c_str(), nullptr, 10);
+                    const unsigned long long channel_number =
+                        std::strtoull(channel.id.c_str(), nullptr, 10);
+                    if (guild_number == 0 || channel_number == 0)
+                    {
+                        set_notice("SERVER OR CHANNEL ID IS INVALID");
+                        return;
+                    }
+                    g_selected_text_channel.clear();
+                    g_page = Page::Voice;
+                    g_focus = 2;
+                    g_selected = 0;
+                    client.join(guild_number, channel_number, channel.name);
+                }
+                else
+                {
+                    g_selected_text_channel = channel.id;
+                    g_page = Page::Chat;
+                    g_last_history_request = now_ms();
+                    client.request_messages(channel.id);
+                }
             }
             else
             {
+                g_keyboard_mode = KeyboardMode::VoiceIds;
                 g_screen = Screen::Keyboard;
                 g_field = 0;
             }
@@ -555,9 +766,17 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
             {
                 activate(g_selected, client, state);
             }
+            else if (!g_selected_text_channel.empty() && state.discord_linked)
+            {
+                g_keyboard_mode = KeyboardMode::Message;
+                g_chat_draft.clear();
+                g_screen = Screen::Keyboard;
+                g_row = 0;
+                g_col = 0;
+            }
             else
             {
-                set_notice("TEXT CHAT BACKEND IS NOT CONNECTED");
+                set_notice("SELECT A DISCORD TEXT CHANNEL");
             }
         }
         else if (g_focus == 3)
@@ -580,8 +799,27 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
     }
     if (edges.options)
     {
-        g_screen = Screen::Keyboard;
-        g_field = 0;
+        if (g_page == Page::Chat && state.discord_linked && !g_selected_text_channel.empty())
+        {
+            g_keyboard_mode = KeyboardMode::Message;
+            g_chat_draft.clear();
+            g_screen = Screen::Keyboard;
+        }
+        else if (g_page == Page::Chat && !state.discord_linked)
+        {
+            g_page = Page::Link;
+            client.link_discord();
+        }
+        else if (g_page == Page::Voice)
+        {
+            g_keyboard_mode = KeyboardMode::VoiceIds;
+            g_field = 0;
+            g_screen = Screen::Keyboard;
+        }
+        else
+        {
+            set_notice("SELECT A CHANNEL FIRST");
+        }
         g_row = 0;
         g_col = 0;
     }
@@ -589,11 +827,11 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
 
 void handle_keyboard(const yap::PadState &edges, yap::Client &client)
 {
-    if (edges.l1)
+    if (g_keyboard_mode == KeyboardMode::VoiceIds && edges.l1)
     {
         g_field = (g_field + 2) % 3;
     }
-    if (edges.r1)
+    if (g_keyboard_mode == KeyboardMode::VoiceIds && edges.r1)
     {
         g_field = (g_field + 1) % 3;
     }
@@ -624,10 +862,18 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
     if (edges.circle)
     {
         g_screen = Screen::Main;
+        g_keyboard_mode = KeyboardMode::VoiceIds;
     }
     if (edges.options)
     {
-        join_typed(client);
+        if (g_keyboard_mode == KeyboardMode::Message)
+        {
+            send_typed_message(client);
+        }
+        else
+        {
+            join_typed(client);
+        }
     }
     if (!edges.cross)
     {
@@ -641,7 +887,7 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
     switch (g_col)
     {
     case 0:
-        if (g_field == 2)
+        if (g_keyboard_mode == KeyboardMode::Message || g_field == 2)
         {
             type_char(' ');
         }
@@ -650,13 +896,28 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
         pop_char();
         break;
     case 2:
-        g_fields[g_field].clear();
+        if (g_keyboard_mode == KeyboardMode::Message)
+        {
+            g_chat_draft.clear();
+        }
+        else
+        {
+            g_fields[g_field].clear();
+        }
         break;
     case 3:
         g_screen = Screen::Main;
+        g_keyboard_mode = KeyboardMode::VoiceIds;
         break;
     case 4:
-        join_typed(client);
+        if (g_keyboard_mode == KeyboardMode::Message)
+        {
+            send_typed_message(client);
+        }
+        else
+        {
+            join_typed(client);
+        }
         break;
     default:
         break;
@@ -671,6 +932,22 @@ void draw_scene(Canvas &canvas) noexcept
     }
     g_client->poll();
     const yap::Snapshot state = g_client->snapshot();
+    if (g_page == Page::Link && state.discord_linked)
+    {
+        g_page = Page::Chat;
+        g_focus = 0;
+    }
+    if (state.discord_linked && g_selected_server.empty() && !state.guilds.empty())
+    {
+        g_selected_server = state.guilds.front().id;
+        g_client->request_channels(g_selected_server);
+    }
+    if (g_page == Page::Chat && state.discord_linked && !g_selected_text_channel.empty() &&
+        now_ms() - g_last_history_request >= 5000)
+    {
+        g_last_history_request = now_ms();
+        g_client->request_messages(g_selected_text_channel);
+    }
     const yap::PadState edges = g_pad.poll();
 
     if (g_screen == Screen::Keyboard)
@@ -686,7 +963,11 @@ void draw_scene(Canvas &canvas) noexcept
     draw_server_rail(canvas, state);
     draw_channel_sidebar(canvas, state);
     draw_header(canvas, state);
-    if (g_page == Page::Chat)
+    if (g_page == Page::Link)
+    {
+        draw_link_view(canvas, state);
+    }
+    else if (g_page == Page::Chat)
     {
         draw_chat_view(canvas, state);
     }
@@ -710,6 +991,7 @@ int main()
     g_pad.open();
     static yap::Client client;
     g_client = &client;
+    client.request_guilds();
     client.poll();
     ps5::demo::run(draw_scene, "YAPFAST PS5 READY");
 }

@@ -15,9 +15,34 @@ struct Participant
     int volume = 100;
 };
 
+struct Guild
+{
+    std::string id;
+    std::string name;
+};
+
+struct Channel
+{
+    std::string id;
+    std::string name;
+    bool voice = false;
+};
+
+struct ChatMessage
+{
+    std::string id;
+    std::string author;
+    std::string timestamp;
+    std::string content;
+};
+
 struct Snapshot
 {
     bool linked = false;
+    bool discord_linked = false;
+    unsigned qr_width = 0;
+    std::string qr_bits;
+    std::string auth_status;
     std::string state = "idle";
     std::string channel_name;
     unsigned long long guild = 0;
@@ -27,6 +52,9 @@ struct Snapshot
     bool deafened = false;
     std::string last_error;
     std::vector<Participant> participants;
+    std::vector<Guild> guilds;
+    std::vector<Channel> channels;
+    std::vector<ChatMessage> messages;
 };
 
 class Client
@@ -43,6 +71,11 @@ class Client
     void set_mute(bool muted);
     void set_deafen(bool deafened);
     void set_volume(unsigned long long user, int volume);
+    void link_discord();
+    void request_guilds();
+    void request_channels(const std::string &guild);
+    void request_messages(const std::string &channel);
+    void send_message(const std::string &channel, const std::string &content);
 
   private:
     void connect_if_needed();

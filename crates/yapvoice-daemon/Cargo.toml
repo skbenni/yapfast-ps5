@@ -10,10 +10,32 @@ yapvoice-proto = { path = "../yapvoice-proto" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 ps5 = { git = "https://github.com/neokuze/ps5-rust", optional = true, features = ["notify"] }
 ps5-std-rt = { git = "https://github.com/neokuze/ps5-rust", optional = true }
+base64 = { version = "0.22", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"], optional = true }
+rsa = { version = "0.9", features = ["getrandom"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "__rustls-tls"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [features]
 default = []
-ps5 = ["dep:ps5", "dep:ps5-std-rt"]
+discord-text = [
+  "dep:base64",
+  "dep:futures-util",
+  "dep:qrcode",
+  "dep:reqwest",
+  "dep:rsa",
+  "dep:rustls",
+  "dep:serde_json",
+  "dep:sha2",
+  "dep:tokio-tungstenite",
+  "dep:webpki-roots",
+]
+ps5 = ["dep:ps5", "dep:ps5-std-rt", "discord-text"]
 
 [[bin]]
 name = "yapvoice-daemon"

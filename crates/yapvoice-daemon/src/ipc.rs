@@ -111,7 +111,7 @@ async fn handle(
                             break Err("line too long".into());
                         }
                         let Some(command) = parse(&line) else { continue };
-                        for reply in run(&shared, &config, &backend, &events, command) {
+                        for reply in run(shared.clone(), &config, &backend, &events, command) {
                             if writer.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
                                 break;
                             }
@@ -150,8 +150,13 @@ async fn handle(
     result
 }
 
+#[cfg(feature = "discord-text")]
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 20 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn run(
-    shared: &Shared,
+    shared: Arc<Shared>,
     config: &Config,
     backend: &Arc<Mutex<Box<dyn VoiceBackend>>>,
     events: &std::sync::mpsc::Sender<VoiceEvent>,
@@ -159,6 +164,89 @@ fn run(
 ) -> Vec<String> {
     let seq = command.seq;
     match command.verb.as_str() {
+        #[cfg(feature = "discord-text")]
+        "auth_start" => {
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::discord_text::link(shared.clone(), dir).await {
+                    crate::notify("Yapfast Discord", &error);
+                    shared.publish("auth_error", &[error]);
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "auth_start" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
+        #[cfg(feature = "discord-text")]
+        "guilds" => {
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::discord_text::guilds(&dir, &shared).await {
+                    shared.publish("text_error", &[error]);
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "guilds" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
+        #[cfg(feature = "discord-text")]
+        "channels" => {
+            let Some(guild) = command.args.first().filter(|id| valid_id(id)) else {
+                return vec![Line::error(seq, "argument", "invalid server id")];
+            };
+            let guild = guild.clone();
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::discord_text::channels(&dir, &shared, &guild).await {
+                    shared.publish("text_error", &[error]);
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "channels" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
+        #[cfg(feature = "discord-text")]
+        "history" => {
+            let Some(channel) = command.args.first().filter(|id| valid_id(id)) else {
+                return vec![Line::error(seq, "argument", "invalid channel id")];
+            };
+            let channel = channel.clone();
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::discord_text::messages(&dir, &shared, &channel).await {
+                    shared.publish("text_error", &[error]);
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "history" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
+        #[cfg(feature = "discord-text")]
+        "message" => {
+            let Some(channel) = command.args.first().filter(|id| valid_id(id)) else {
+                return vec![Line::error(seq, "argument", "invalid channel id")];
+            };
+            let Some(content) = command.args.get(1).map(|value| unescape(value)) else {
+                return vec![Line::error(seq, "argument", "message content is missing")];
+            };
+            let channel = channel.clone();
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                if let Err(error) =
+                    crate::discord_text::send_message(&dir, &shared, &channel, &content).await
+                {
+                    shared.publish("text_error", &[error]);
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "message" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
         "status" => shared.snapshot(),
         "ping" => vec![format!("S {seq} ok {}", command.args.first().map(String::as_str).unwrap_or("0"))],
         "join" => {
