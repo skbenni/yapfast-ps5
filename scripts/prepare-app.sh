@@ -27,6 +27,15 @@ import pathlib
 
 path = pathlib.Path("tools/build.sh")
 text = path.read_text()
+old = '''"$tool" self --sign --in "$build/eboot.elf" --out "$app/eboot.bin" \\
+    --magic "$fself_magic"'''
+new = '''"$tool" self --sign --in "$build/eboot.elf" --out "$app/eboot.bin" \\
+    --magic "$fself_magic" --include-procparam-segment'''
+if "--include-procparam-segment" not in text:
+    if old not in text:
+        raise SystemExit("unexpected boilerplate FSELF command; cannot include app process parameters")
+    text = text.replace(old, new, 1)
+
 old = '''    -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \\
     --as-needed "$sdk_root"/target/lib/*.so'''
 new = '''    -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \\
