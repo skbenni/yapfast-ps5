@@ -153,6 +153,7 @@ fn http_client() -> Result<Client, String> {
             .https_only(true)
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(15))
+            .cookie_store(true)
             .use_preconfigured_tls(tls_config()?.as_ref().clone())
             .build()
             .map_err(|_| "HTTPS client initialization failed".to_owned())
@@ -501,10 +502,15 @@ async fn remote_auth_login(
         .await
         .map_err(|_| LoginError::Failed("Could not exchange Discord login ticket".to_owned()))?;
     let status = response.status();
+    let cookies = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .count();
     let text = response.text().await.unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     log_msg(&format!(
-        "auth: login POST returned HTTP {}",
+        "auth: login POST returned HTTP {} ({cookies} cookies)",
         status.as_u16()
     ));
     if !status.is_success() {

@@ -13,7 +13,7 @@ ps5-std-rt = { git = "https://github.com/neokuze/ps5-rust", optional = true }
 base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "cookies"], optional = true }
 rsa = { version = "0.9", features = ["getrandom"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde_json = { version = "1", optional = true }
