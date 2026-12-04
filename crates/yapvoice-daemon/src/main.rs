@@ -87,7 +87,7 @@ pub fn log_msg(message: &str) {
         .map(|d| d.as_secs())
         .unwrap_or_default();
     let line = format!("[{stamp}] {message}");
-    eprintln!("{line}");
+    let _ = writeln!(std::io::stderr(), "{line}");
     if let Some(log) = LOG.get() {
         if let Ok(mut guard) = log.lock() {
             if let Some(file) = guard.as_mut() {
