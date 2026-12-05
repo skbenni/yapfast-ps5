@@ -202,6 +202,24 @@ fn run(
         #[cfg(not(feature = "discord-text"))]
         "auth_token" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
         #[cfg(feature = "discord-text")]
+        "auth_token_page" => {
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                match crate::discord_text::link_token_page(shared.clone(), dir).await {
+                    Ok(()) => crate::log_msg("auth: token page login completed"),
+                    Err(error) => {
+                        crate::log_msg(&format!("auth: token page login failed: {error}"));
+                        crate::notify("Yapfast Discord", &error);
+                        shared.publish("auth_error", &[error]);
+                    }
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "auth_token_page" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
+        #[cfg(feature = "discord-text")]
         "auth_cancel" => {
             crate::discord_text::cancel_login();
             vec![Line::reply(seq, true)]

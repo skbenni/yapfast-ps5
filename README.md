@@ -131,11 +131,11 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
    otherwise it opens with the daemon offline.
 5. In the server rail, choose **DISCORD LOGIN** and select QR or token. QR is
    recommended: scan with the Discord mobile app, then select a server and text
-   channel. Token login checks the pasted token with Discord before saving it;
-   using a copied token can sign the other app or browser session out. The daemon
-   keeps the linked session in `/data/yapfast/discord-token` with owner-only
-   access. If a captcha invalidates a QR ticket, the daemon automatically shows
-   a fresh QR while retaining Discord's device cookies.
+   channel. Token login shows a QR code and its local URL for a browser form;
+   Discord checks the submitted token before it is saved. A copied token can sign
+   the other app or browser session out. The daemon keeps the linked session in
+   `/data/yapfast/discord-token` with owner-only access. If a captcha invalidates
+   a QR ticket, it automatically shows a fresh QR while retaining device cookies.
 
 The CI package uses the Games category. The app does not upload or start the
 daemon itself. The Media-category metadata remains in
@@ -151,9 +151,8 @@ ShadowMountPlus registers and launches the native app.
 - Cross selects. Options opens the on-screen keyboard for guild/channel IDs and
   an optional name (L1/R1 changes field, Square backspace, Options joins).
 - Square mutes, Circle leaves and Triangle joins the last voice channel.
-- The Discord login screen offers QR login or a pasted token; the token keyboard
-  uses **UPPER/LOWER** to switch letter case, **Square** to delete, and **Options**
-  or **LINK** to submit.
+- The Discord login screen offers QR login or token login. Token login displays a
+  QR code and its local URL; open it in a browser, paste the token and submit.
 - Guild and channel IDs are available in Discord's channel link.
 - In Chat, Options opens the message keyboard; the daemon sends the message and
   polls the open channel for updates. New messages trigger a PS5 notification.

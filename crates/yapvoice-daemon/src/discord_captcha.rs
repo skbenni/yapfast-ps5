@@ -137,6 +137,128 @@ impl Page {
     }
 }
 
+pub struct TokenPage {
+    pub url: String,
+    path: String,
+    listener: TcpListener,
+}
+
+impl TokenPage {
+    pub async fn serve() -> Result<Self, String> {
+        let on_console = std::path::Path::new("/data").is_dir();
+        let host = if on_console { "0.0.0.0" } else { "127.0.0.1" };
+        let listener = TcpListener::bind((host, 0))
+            .await
+            .map_err(|_| "Could not open the token page".to_owned())?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| "Could not open the token page".to_owned())?
+            .port();
+        let path = format!("/login/token/{}", uuid(0).replace('-', ""));
+        let address = if on_console {
+            local_ip()
+        } else {
+            "127.0.0.1".to_owned()
+        };
+        let url = format!("http://{address}:{port}{path}");
+        Ok(Self {
+            url,
+            path,
+            listener,
+        })
+    }
+
+    pub async fn token(&self) -> Result<String, String> {
+        tokio::time::timeout(WAIT, async {
+            let mut requests = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    connection = self.listener.accept(), if requests.len() < MAX_CONNECTIONS => {
+                        let (stream, _) = connection
+                            .map_err(|_| "The token page stopped listening".to_owned())?;
+                        requests.push(self.answer(stream));
+                    }
+                    Some(answer) = requests.next() => match answer {
+                        Ok(Some(token)) => return Ok(token),
+                        Ok(None) => {}
+                        Err(_) => {}
+                    },
+                }
+            }
+        })
+        .await
+        .map_err(|_| "The token page timed out. Try again.".to_owned())?
+    }
+
+    async fn answer(&self, mut stream: TcpStream) -> Result<Option<String>, String> {
+        let (head, body) = tokio::time::timeout(REQUEST_WAIT, read(&mut stream))
+            .await
+            .map_err(|_| "no request came".to_owned())??;
+        let mut words = head.split(' ');
+        let (method, path) = (words.next(), words.next());
+        if path != Some(self.path.as_str()) {
+            respond(&mut stream, "404 Not Found", "text/plain", b"").await?;
+            return Ok(None);
+        }
+        match method {
+            Some("GET") => {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    token_form().as_bytes(),
+                )
+                .await?;
+                Ok(None)
+            }
+            Some("POST") if !body.is_empty() && body.len() <= 12 * 1024 => {
+                let token = url::form_urlencoded::parse(&body)
+                    .find(|(name, _)| name == "token")
+                    .map(|(_, value)| value.into_owned())
+                    .filter(|token| {
+                        !token.trim().is_empty()
+                            && token.len() <= 4096
+                            && !token.chars().any(char::is_whitespace)
+                    });
+                let Some(token) = token else {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/html; charset=utf-8",
+                        token_error().as_bytes(),
+                    )
+                    .await?;
+                    return Ok(None);
+                };
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    token_received().as_bytes(),
+                )
+                .await?;
+                Ok(Some(token))
+            }
+            _ => {
+                respond(&mut stream, "400 Bad Request", "text/plain", b"").await?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn token_form() -> String {
+    r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="referrer" content="no-referrer"><title>Yapfast Discord token login</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#1e1f22;color:#dbdee1;font:16px system-ui,sans-serif}.card{width:min(520px,calc(100vw - 40px));padding:32px;border-radius:18px;background:#2b2d31;box-sizing:border-box}h1{font-size:22px;margin:0 0 10px}p{color:#b5bac1;line-height:1.5}input{box-sizing:border-box;width:100%;padding:14px;border:1px solid #4e5058;border-radius:8px;background:#1e1f22;color:#f2f3f5;font:15px monospace}button{margin-top:16px;padding:12px 20px;border:0;border-radius:8px;background:#5865f2;color:white;font-weight:700;font-size:15px}#note{min-height:24px;margin-top:16px}</style><main class="card"><h1>Link Discord to Yapfast</h1><p>Paste your Discord token. It is sent only to the Yapfast daemon on your local network and is checked before it is saved.</p><form method="post"><input type="password" name="token" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="4096" placeholder="Discord token" required><button type="submit">Check and link</button></form></main></html>"#.to_owned()
+}
+
+fn token_error() -> String {
+    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Yapfast</title><p>That token format is invalid. Return to the token page and try again.</p></html>".to_owned()
+}
+
+fn token_received() -> String {
+    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"referrer\" content=\"no-referrer\"><title>Yapfast</title><p>Token received. Return to Yapfast while Discord checks it.</p></html>".to_owned()
+}
+
 fn local_ip() -> String {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
@@ -315,5 +437,32 @@ mod tests {
         stream.read_to_end(&mut answer).await.unwrap();
         assert!(answer.starts_with(b"HTTP/1.1 204 No Content\r\n"));
         assert_eq!(solution.await.unwrap().unwrap(), "solved");
+    }
+
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn serves_a_token_form_and_returns_its_value_without_echoing_it() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let page = TokenPage::serve().await.unwrap();
+        let url = page.url.clone();
+        let token = tokio::spawn(async move { page.token().await });
+        let client = reqwest::Client::new();
+        let html = client.get(&url).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("name=\"token\""));
+        assert!(html.contains("type=\"password\""));
+
+        let submitted = "abc.def_123-Token";
+        let response = client
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("token={submitted}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let confirmation = response.text().await.unwrap();
+        assert!(confirmation.contains("Token received"));
+        assert!(!confirmation.contains(submitted));
+        assert_eq!(token.await.unwrap().unwrap(), submitted);
     }
 }

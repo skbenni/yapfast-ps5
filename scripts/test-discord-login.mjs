@@ -133,6 +133,27 @@ try {
   socket.write(`C ${sequence++} hello 1 ${ipcToken} pc-login-test\n`);
   await waitForLine((line) => line.startsWith("S 1 ok "), "daemon hello");
 
+  await command("auth_token_page");
+  const tokenPageEvent = await waitForLine((line) => {
+    const value = line.split(" ");
+    return value[0] === "S" && value[1] === "0" && value[2] === "auth_url";
+  }, "token-page URL");
+  const tokenUrl = decodeURIComponent(tokenPageEvent.split(" ")[3]);
+  assert.match(tokenUrl, /\/login\/token\//);
+  const tokenForm = await fetch(tokenUrl).then((response) => response.text());
+  assert.match(tokenForm, /type="password"/);
+  assert.match(tokenForm, /name="token"/);
+  const formResponse = await fetch(tokenUrl, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ token: "yapfast-test-token" }),
+  });
+  assert.equal(formResponse.status, 200);
+  const formConfirmation = await formResponse.text();
+  assert.match(formConfirmation, /Token received/);
+  assert.doesNotMatch(formConfirmation, /yapfast-test-token/);
+  await event("auth_status", "LINKED");
+
   await command("auth_token", ["yapfast-test-token"]);
   await event("auth_status", "LINKED");
   await command("auth_token", ["invalid-test-token"]);
