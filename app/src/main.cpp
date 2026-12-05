@@ -516,7 +516,8 @@ void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
                     3, kAmber);
         const bool waiting = token_page || state.auth_status == "CHECKING TOKEN" ||
                              state.auth_status == "CHECKING CAPTCHA" ||
-                             state.auth_status == "CONNECTING";
+                             state.auth_status == "CONNECTING" ||
+                             state.auth_status == "CANCELLING";
         const char *hint = token_page ? "WAITING FOR TOKEN PAGE" :
                            waiting ? "WAITING FOR DISCORD" :
                                      "USE YOUR DISCORD MOBILE APP TO SCAN THE QR";
@@ -850,6 +851,7 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
             if (edges.circle && state.auth_status == "CHECKING TOKEN")
             {
                 client.cancel_discord_link();
+                g_login_view = LoginView::Qr;
             }
             else if (edges.circle)
             {
@@ -859,7 +861,6 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
         else if (edges.circle)
         {
             client.cancel_discord_link();
-            g_login_view = LoginView::Choose;
         }
         return;
     }
@@ -1179,7 +1180,9 @@ void draw_scene(Canvas &canvas) noexcept
     {
         g_login_view = LoginView::Choose;
     }
-    if (g_page == Page::Link && state.auth_status == "FAILED" && g_screen == Screen::Main)
+    if (g_page == Page::Link &&
+        (state.auth_status == "FAILED" || state.auth_status == "CANCELLED") &&
+        g_screen == Screen::Main)
     {
         g_login_view = LoginView::Choose;
     }

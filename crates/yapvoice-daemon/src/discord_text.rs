@@ -97,10 +97,26 @@ fn auth_cancel_notify() -> &'static Notify {
     AUTH_CANCEL_NOTIFY.get_or_init(Notify::new)
 }
 
-pub(crate) fn cancel_login() {
+async fn wait_for_auth_cancel() {
+    loop {
+        auth_cancel_notify().notified().await;
+        if AUTH_CANCELLED.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+}
+
+pub(crate) fn cancel_login() -> bool {
+    if !AUTH_BUSY.load(Ordering::SeqCst) {
+        return false;
+    }
+    AUTH_CANCELLED.store(true, Ordering::SeqCst);
     if AUTH_BUSY.load(Ordering::SeqCst) {
-        AUTH_CANCELLED.store(true, Ordering::SeqCst);
         auth_cancel_notify().notify_one();
+        true
+    } else {
+        AUTH_CANCELLED.store(false, Ordering::SeqCst);
+        false
     }
 }
 
@@ -219,6 +235,7 @@ struct AuthGuard;
 
 impl Drop for AuthGuard {
     fn drop(&mut self) {
+        AUTH_CANCELLED.store(false, Ordering::SeqCst);
         AUTH_BUSY.store(false, Ordering::SeqCst);
     }
 }
@@ -375,7 +392,12 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     let _guard = AuthGuard;
     log_msg("auth: starting Discord QR link");
     let client = new_http_client()?;
-    learn_build_number(&client).await;
+    tokio::select! {
+        _ = learn_build_number(&client) => {}
+        _ = wait_for_auth_cancel() => {
+            return Err("Discord login was cancelled".into());
+        }
+    }
     drop(client);
     const QR_RESTARTS: usize = 2;
     for restart in 0..=QR_RESTARTS {
@@ -405,10 +427,15 @@ enum QrAttempt {
 
 async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, String> {
     publish(&shared, "auth_status", &["CONNECTING".into()]);
-    let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048))
-        .await
-        .map_err(|_| "Could not create Discord login key".to_owned())?
-        .map_err(|_| "Could not create Discord login key".to_owned())?;
+    let key = tokio::select! {
+        key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048)) => {
+            key.map_err(|_| "Could not create Discord login key".to_owned())?
+                .map_err(|_| "Could not create Discord login key".to_owned())?
+        }
+        _ = wait_for_auth_cancel() => {
+            return Err("Discord login was cancelled".into());
+        }
+    };
     let public = key
         .to_public_key()
         .to_public_key_der()
@@ -439,15 +466,20 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
     } else {
         Connector::Rustls(tls_config()?)
     };
-    let (mut socket, _) = connect_async_tls_with_config(request, None, false, Some(connector))
-        .await
-        .map_err(|_| "Could not connect to Discord login service".to_owned())?;
+    let (mut socket, _) = tokio::select! {
+        result = connect_async_tls_with_config(request, None, false, Some(connector)) => {
+            result.map_err(|_| "Could not connect to Discord login service".to_owned())?
+        }
+        _ = wait_for_auth_cancel() => {
+            return Err("Discord login was cancelled".into());
+        }
+    };
     let mut heartbeat = tokio::time::interval(Duration::from_secs(40));
     heartbeat.tick().await;
 
     loop {
         let next = tokio::select! {
-            _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+            _ = wait_for_auth_cancel() => {
                 return Err("Discord login was cancelled".into());
             }
             _ = heartbeat.tick() => {
@@ -580,7 +612,7 @@ pub async fn link_token_page(shared: Arc<Shared>, dir: PathBuf) -> Result<(), St
     notify("Yapfast", "Open the QR or link to paste your Discord token");
     let input = tokio::select! {
         input = page.token() => input?,
-        _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+        _ = wait_for_auth_cancel() => {
             return Err("Discord login was cancelled".into());
         }
     };
@@ -605,8 +637,16 @@ async fn complete_token_login(
     log_msg("auth: validating pasted Discord token");
     publish(&shared, "auth_status", &["CHECKING TOKEN".into()]);
     let client = new_http_client()?;
-    learn_build_number(&client).await;
+    tokio::select! {
+        _ = learn_build_number(&client) => {}
+        _ = wait_for_auth_cancel() => {
+            return Err("Discord login was cancelled".into());
+        }
+    }
     validate_token(&client, &shared, &token).await?;
+    if AUTH_CANCELLED.load(Ordering::SeqCst) {
+        return Err("Discord login was cancelled".into());
+    }
     save_token(&dir, &token)?;
     start_notification_poller(shared.clone());
     clear_qr(&shared);
@@ -631,17 +671,28 @@ async fn validate_token(client: &Client, shared: &Shared, token: &str) -> Result
                 request = request.header(name, value);
             }
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| "Could not reach Discord to check the token".to_owned())?;
+        let response = tokio::select! {
+            response = request.send() => {
+                response.map_err(|_| "Could not reach Discord to check the token".to_owned())?
+            }
+            _ = wait_for_auth_cancel() => {
+                return Err("Discord login was cancelled".into());
+            }
+        };
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|_| "Discord returned an unreadable token response".to_owned())?;
+        let text = tokio::select! {
+            text = response.text() => {
+                text.map_err(|_| "Discord returned an unreadable token response".to_owned())?
+            }
+            _ = wait_for_auth_cancel() => {
+                return Err("Discord login was cancelled".into());
+            }
+        };
         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status.is_success() {
+            if AUTH_CANCELLED.load(Ordering::SeqCst) {
+                return Err("Discord login was cancelled".into());
+            }
             return Ok(());
         }
         if let Some(captcha) = Captcha::from_body(&value) {
@@ -653,7 +704,7 @@ async fn validate_token(client: &Client, shared: &Shared, token: &str) -> Result
             publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
             let solution = tokio::select! {
                 solution = page.solution() => solution?,
-                _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+                _ = wait_for_auth_cancel() => {
                     return Err("Discord login was cancelled".into());
                 }
             };
@@ -698,6 +749,7 @@ pub(crate) fn start_notification_poller(shared: Arc<Shared>) {
 enum LoginError {
     Captcha(Captcha),
     InvalidTicket,
+    Cancelled,
     Failed(String),
 }
 
@@ -725,6 +777,9 @@ async fn trade_ticket(
             Err(LoginError::InvalidTicket) => {
                 return Err("Discord rejected the login ticket before captcha".into());
             }
+            Err(LoginError::Cancelled) => {
+                return Err("Discord login was cancelled".into());
+            }
             Err(LoginError::Captcha(captcha)) => {
                 if shown == TRIES {
                     return Err("Discord did not accept the captcha. Try again.".into());
@@ -739,7 +794,7 @@ async fn trade_ticket(
                 let mut open = true;
                 let sol = loop {
                     tokio::select! {
-                        _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+                        _ = wait_for_auth_cancel() => {
                             return Err("Discord login was cancelled".into());
                         }
                         solution = &mut solution => break solution?,
@@ -787,17 +842,26 @@ async fn remote_auth_login(
             request = request.header(name, value);
         }
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|_| LoginError::Failed("Could not exchange Discord login ticket".to_owned()))?;
+    let response = tokio::select! {
+        response = request.send() => {
+            response.map_err(|_| LoginError::Failed("Could not exchange Discord login ticket".to_owned()))?
+        }
+        _ = wait_for_auth_cancel() => {
+            return Err(LoginError::Cancelled);
+        }
+    };
     let status = response.status();
     let cookies = response
         .headers()
         .get_all(header::SET_COOKIE)
         .iter()
         .count();
-    let text = response.text().await.unwrap_or_default();
+    let text = tokio::select! {
+        text = response.text() => text.unwrap_or_default(),
+        _ = wait_for_auth_cancel() => {
+            return Err(LoginError::Cancelled);
+        }
+    };
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     log_msg(&format!(
         "auth: login POST returned HTTP {} ({cookies} cookies)",

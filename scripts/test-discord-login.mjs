@@ -164,6 +164,11 @@ try {
   await waitForLine((line) => line.startsWith(`S ${helloSequence} ok `), "restored daemon hello");
   await event("auth_status", "LINKED");
 
+  await command("auth_token_page");
+  await event("auth_status", "OPEN TOKEN PAGE IN BROWSER");
+  await command("auth_cancel");
+  await event("auth_status", "CANCELLED");
+
   await command("auth_token", ["yapfast-test-token"]);
   await event("auth_status", "LINKED");
   await command("auth_token", ["invalid-test-token"]);
@@ -200,9 +205,14 @@ try {
   await post("/_control/qr-confirm");
   await event("auth_status", "LINKED");
 
+  await command("auth_start");
+  await event("auth_status", "SCAN WITH DISCORD MOBILE");
+  await command("auth_cancel");
+  await event("auth_status", "CANCELLED");
+
   const saved = (await readFile(path.join(dataDir, "discord-token"), "utf8")).trim();
   assert.equal(saved, "yapfast-test-token");
-  console.log("PC test passed: token checks, multi-captcha exchange, and QR restart after code 20042.");
+  console.log("PC test passed: token page, validation, cancellation, multi-captcha exchange and QR restart.");
 } finally {
   socket?.destroy();
   for (const child of children) {
