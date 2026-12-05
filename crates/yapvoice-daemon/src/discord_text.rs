@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -122,6 +122,48 @@ fn heartbeat_session_id() -> String {
         .unwrap_or_default()
 }
 
+fn get_timezone() -> &'static str {
+    static ZONE: OnceLock<String> = OnceLock::new();
+    ZONE.get_or_init(|| {
+        iana_time_zone::get_timezone()
+            .ok()
+            .unwrap_or_else(|| "Europe/Berlin".to_owned())
+    })
+}
+
+static BUILD_NUMBER: AtomicU64 = AtomicU64::new(0);
+static LEARNED_BUILD: AtomicBool = AtomicBool::new(false);
+
+async fn learn_build_number(client: &Client) {
+    if LEARNED_BUILD.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(resp) = client.get("https://discord.com/app").send().await {
+        if let Ok(text) = resp.text().await {
+            const KEY: &[u8] = br#""BUILD_NUMBER":""#;
+            if let Some(at) = text.as_bytes().windows(KEY.len()).position(|w| w == KEY) {
+                let digits = &text.as_bytes()[at + KEY.len()..];
+                let end = digits.iter().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+                if let Ok(num) = std::str::from_utf8(&digits[..end]).unwrap_or("").parse::<u64>() {
+                    if num > 0 {
+                        BUILD_NUMBER.store(num, Ordering::Relaxed);
+                        LEARNED_BUILD.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn current_build_number() -> u64 {
+    let n = BUILD_NUMBER.load(Ordering::Relaxed);
+    if n == 0 {
+        CLIENT_BUILD_NUMBER
+    } else {
+        n
+    }
+}
+
 struct AuthGuard;
 
 impl Drop for AuthGuard {
@@ -188,7 +230,7 @@ fn super_properties() -> String {
             "referrer_current": "",
             "referring_domain_current": "",
             "release_channel": "stable",
-            "client_build_number": CLIENT_BUILD_NUMBER,
+            "client_build_number": current_build_number(),
             "client_event_source": null,
             "client_launch_id": launch_id(),
             "launch_signature": launch_signature(),
@@ -248,6 +290,8 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     let _guard = AuthGuard;
     log_msg("auth: starting Discord QR link");
     publish(&shared, "auth_status", &["CONNECTING".into()]);
+    let client = http_client().map_err(|e| e.to_string())?;
+    learn_build_number(&client).await;
     let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048))
         .await
         .map_err(|_| "Could not create Discord login key".to_owned())?
@@ -546,20 +590,16 @@ async fn remote_auth_login(
     ticket: &str,
     solved: Option<(&Captcha, &str)>,
 ) -> Result<String, LoginError> {
-    let mut request = http_client()
-        .map_err(LoginError::Failed)?
+    let client = http_client().map_err(LoginError::Failed)?;
+    let body = json!({"ticket": ticket});
+    let mut request = client
         .post(format!("{API}/users/@me/remote-auth/login"))
         .header("X-Super-Properties", super_properties())
         .header("X-Discord-Locale", "en-US")
-        .header("X-Discord-Timezone", "Europe/Berlin")
+        .header("X-Discord-Timezone", get_timezone())
         .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .header(header::ORIGIN, "https://discord.com");
-    let body = if let Some((_, solution)) = solved {
-        json!({"ticket": ticket, "captcha_key": [solution]})
-    } else {
-        json!({"ticket": ticket})
-    };
-    let mut request = request.json(&body);
+        .header(header::ORIGIN, "https://discord.com")
+        .json(&body);
     if let Some((captcha, solution)) = solved {
         for (name, value) in captcha.headers(solution) {
             request = request.header(name, value);

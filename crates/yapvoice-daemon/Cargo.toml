@@ -20,6 +20,7 @@ serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "__rustls-tls"], optional = true }
 webpki-roots = { version = "1", optional = true }
+iana-time-zone = { version = "0.1", optional = true }
 
 [features]
 default = []
@@ -34,6 +35,7 @@ discord-text = [
   "dep:sha2",
   "dep:tokio-tungstenite",
   "dep:webpki-roots",
+  "dep:iana-time-zone",
 ]
 ps5 = ["dep:ps5", "dep:ps5-std-rt", "discord-text"]
 
