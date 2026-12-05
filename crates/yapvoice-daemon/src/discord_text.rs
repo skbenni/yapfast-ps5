@@ -240,18 +240,19 @@ fn tls_config() -> Result<Arc<ClientConfig>, String> {
     Ok(config)
 }
 
+fn new_http_client() -> Result<Client, String> {
+    reqwest::Client::builder()
+        .https_only(test_server().is_none())
+        .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(15))
+        .cookie_provider(crate::discord_cookies::jar())
+        .use_preconfigured_tls(tls_config()?.as_ref().clone())
+        .build()
+        .map_err(|_| "HTTPS client initialization failed".to_owned())
+}
+
 fn http_client() -> Result<Client, String> {
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .https_only(test_server().is_none())
-            .user_agent(user_agent())
-            .connect_timeout(Duration::from_secs(15))
-            .cookie_provider(crate::discord_cookies::jar())
-            .use_preconfigured_tls(tls_config()?.as_ref().clone())
-            .build()
-            .map_err(|_| "HTTPS client initialization failed".to_owned())
-    })
-    .clone()
+    HTTP.get_or_init(new_http_client).clone()
 }
 
 pub(crate) fn init_cookies(dir: &Path) {
@@ -346,8 +347,9 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     AUTH_CANCELLED.store(false, Ordering::SeqCst);
     let _guard = AuthGuard;
     log_msg("auth: starting Discord QR link");
-    let client = http_client().map_err(|e| e.to_string())?;
+    let client = new_http_client()?;
     learn_build_number(&client).await;
+    drop(client);
     const QR_RESTARTS: usize = 2;
     for restart in 0..=QR_RESTARTS {
         match qr_login_attempt(shared.clone(), &dir).await? {
@@ -482,8 +484,11 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a login ticket".to_owned())?;
                 log_msg("auth: trading login ticket");
+                let client = new_http_client()?;
                 let encrypted =
-                    match trade_ticket(ticket, &mut socket, &mut heartbeat, &shared).await? {
+                    match trade_ticket(&client, ticket, &mut socket, &mut heartbeat, &shared)
+                        .await?
+                    {
                         TicketTrade::Token(encrypted) => encrypted,
                         TicketTrade::RestartQr => {
                             let _ = socket.close(None).await;
@@ -535,7 +540,7 @@ pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Res
     let token = token.to_owned();
     log_msg("auth: validating pasted Discord token");
     publish(&shared, "auth_status", &["CHECKING TOKEN".into()]);
-    let client = http_client()?;
+    let client = new_http_client()?;
     learn_build_number(&client).await;
     validate_token(&client, &shared, &token).await?;
     save_token(&dir, &token)?;
@@ -638,6 +643,7 @@ enum TicketTrade {
 }
 
 async fn trade_ticket(
+    client: &Client,
     ticket: &str,
     socket: &mut Socket,
     heartbeat: &mut tokio::time::Interval,
@@ -647,7 +653,7 @@ async fn trade_ticket(
     let mut solved: Option<(Captcha, String)> = None;
     for shown in 0..=TRIES {
         let solution = solved.as_ref().map(|(c, s)| (c, s.as_str()));
-        match remote_auth_login(ticket, solution).await {
+        match remote_auth_login(client, ticket, solution).await {
             Ok(encrypted) => return Ok(TicketTrade::Token(encrypted)),
             Err(LoginError::InvalidTicket) if solved.is_some() => {
                 return Ok(TicketTrade::RestartQr);
@@ -700,10 +706,10 @@ async fn trade_ticket(
 }
 
 async fn remote_auth_login(
+    client: &Client,
     ticket: &str,
     solved: Option<(&Captcha, &str)>,
 ) -> Result<String, LoginError> {
-    let client = http_client().map_err(LoginError::Failed)?;
     let body = json!({"ticket": ticket});
     let mut request = client
         .post(format!("{}/users/@me/remote-auth/login", api_base()))
