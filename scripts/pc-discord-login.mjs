@@ -68,6 +68,11 @@ function statusValue(line) {
     : null;
 }
 
+function isQrLine(line) {
+  const values = fields(line);
+  return values[0] === "S" && values[1] === "0" && values[2] === "auth_qr" && Number(values[3]) > 0;
+}
+
 function openBrowser(url) {
   const result = spawnSync("powershell.exe", [
     "-NoProfile",
@@ -122,20 +127,27 @@ try {
   await waitForLine((line) => line.startsWith("S 2 ok"), "QR-login acknowledgement");
 
   const qr = await waitForLine((line) => {
-    const value = fields(line);
-    return value[0] === "S" && value[1] === "0" && value[2] === "auth_qr" && Number(value[3]) > 0;
+    return isQrLine(line);
   }, "Discord QR code");
   const qrFields = fields(qr);
   const qrFile = path.join(dataDir, "discord-login.html");
   await writeFile(qrFile, makeQrHtml(Number(qrFields[3]), unescape(qrFields[4] ?? "")));
   console.log("A Discord QR code opened in the PC browser. Scan it with the Discord mobile app.");
   openBrowser(qrFile);
+  await waitForLine((line) => statusValue(line) === "SCAN WITH DISCORD MOBILE", "QR ready status");
 
   let captchaCount = 0;
   for (;;) {
     const line = await waitForLine((value) => statusValue(value) !== null || value.includes(" auth_error "), "Discord login result", 600000);
     const status = statusValue(line);
-    if (status === "SOLVE CAPTCHA ON PHONE") {
+    if (status === "SCAN WITH DISCORD MOBILE") {
+      const newQr = await waitForLine(isQrLine, "replacement Discord QR code");
+      const newQrFields = fields(newQr);
+      await writeFile(qrFile, makeQrHtml(Number(newQrFields[3]), unescape(newQrFields[4] ?? "")));
+      console.log("Discord issued a fresh QR after the captcha. Scan the replacement code.");
+      openBrowser(qrFile);
+    } else if (status === "SOLVE CAPTCHA ON PHONE") {
+      await waitForLine(isQrLine, "captcha page QR code");
       const url = await captchaUrl();
       captchaCount++;
       console.log(`Opening captcha ${captchaCount} in the PC browser.`);
@@ -152,5 +164,12 @@ try {
 } finally {
   socket?.destroy();
   daemon.kill();
+  try {
+    const log = await readFile(path.join(dataDir, "yapvoice.log"), "utf8");
+    const trace = log
+      .split(/\r?\n/)
+      .filter((line) => /auth: (login POST returned|Discord asked for hCaptcha|captcha solution received|link failed|link completed)/.test(line));
+    if (trace.length) console.log(`Discord login trace:\n${trace.join("\n")}`);
+  } catch {}
   await rm(dataDir, { recursive: true, force: true });
 }
