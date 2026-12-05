@@ -154,6 +154,16 @@ try {
   assert.doesNotMatch(formConfirmation, /yapfast-test-token/);
   await event("auth_status", "LINKED");
 
+  const oldSocket = socket;
+  const closed = once(oldSocket, "close");
+  oldSocket.destroy();
+  await closed;
+  socket = await connectDaemon();
+  const helloSequence = sequence++;
+  socket.write(`C ${helloSequence} hello 1 ${ipcToken} pc-login-test\n`);
+  await waitForLine((line) => line.startsWith(`S ${helloSequence} ok `), "restored daemon hello");
+  await event("auth_status", "LINKED");
+
   await command("auth_token", ["yapfast-test-token"]);
   await event("auth_status", "LINKED");
   await command("auth_token", ["invalid-test-token"]);

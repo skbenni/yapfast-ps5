@@ -148,6 +148,7 @@ ShadowMountPlus registers and launches the native app.
 
 - D-pad left/right moves between the server rail, channel list, content and call
   panel; up/down selects. L1/R1 switches between Chat and Voice.
+- Without a saved Discord login, the app opens directly on the QR/token chooser.
 - Cross selects. Options opens the on-screen keyboard for guild/channel IDs and
   an optional name (L1/R1 changes field, Square backspace, Options joins).
 - Square mutes, Circle leaves and Triangle joins the last voice channel.
