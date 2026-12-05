@@ -383,7 +383,7 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a login ticket".to_owned())?;
                 log_msg("auth: trading login ticket");
-                let encrypted = solve_login(ticket, &shared, &mut socket, &mut heartbeat).await?;
+                let encrypted = trade_ticket(ticket, &mut socket, &mut heartbeat, &shared).await?;
                 log_msg("auth: login token received");
                 let token = String::from_utf8(encrypted_bytes(&key, &Value::String(encrypted))?)
                     .map_err(|_| "Discord returned an invalid login".to_owned())?;
@@ -441,40 +441,20 @@ enum LoginError {
     Failed(String),
 }
 
-async fn solve_login(
+async fn trade_ticket(
     ticket: &str,
-    shared: &Shared,
     socket: &mut Socket,
     heartbeat: &mut tokio::time::Interval,
+    shared: &Shared,
 ) -> Result<String, String> {
     const TRIES: usize = 10;
-    let mut ticket = ticket.to_owned();
     let mut solved: Option<(Captcha, String)> = None;
-    for tries in 0..=TRIES {
-        if solved.is_some() {
-            if let Some(encrypted) =
-                pending_finish(socket, &mut ticket, Duration::from_secs(2)).await?
-            {
-                return Ok(encrypted);
-            }
-        }
-        let answer = solved
-            .as_ref()
-            .map(|(captcha, solution)| (captcha, solution.as_str()));
-        match remote_auth_login(&ticket, answer).await {
-            Ok(token) => return Ok(token),
-            Err(LoginError::Failed(message)) => {
-                if solved.is_some() && message.contains("HTTP 404") {
-                    if let Some(encrypted) =
-                        pending_finish(socket, &mut ticket, Duration::from_secs(10)).await?
-                    {
-                        return Ok(encrypted);
-                    }
-                }
-                return Err(message);
-            }
+    for shown in 0..=TRIES {
+        let solution = solved.as_ref().map(|(c, s)| (c, s.as_str()));
+        match remote_auth_login(ticket, solution).await {
+            Ok(encrypted) => return Ok(encrypted),
             Err(LoginError::Captcha(captcha)) => {
-                if tries == TRIES {
+                if shown == TRIES {
                     return Err("Discord did not accept the captcha. Try again.".into());
                 }
                 let page = Page::serve(&captcha).await?;
@@ -482,109 +462,23 @@ async fn solve_login(
                 publish_qr(shared, &page.url)?;
                 publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
                 notify("Yapfast", "Solve the Discord captcha on your phone");
-                let solution = page.solution();
-                tokio::pin!(solution);
-                let solution = loop {
-                    tokio::select! {
-                        solution = &mut solution => break solution?,
-                        _ = heartbeat.tick() => {
-                            socket
-                                .send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
-                                .await
-                                .map_err(|_| "Discord login connection ended".to_owned())?;
-                        }
-                        message = socket.next() => match message {
-                            Some(Ok(Message::Text(text))) => {
-                                let value: Value =
-                                    serde_json::from_str(&text).unwrap_or(Value::Null);
-                                let op = value["op"].as_str().unwrap_or_default();
-                                log_msg(&format!("auth: gateway op {op} during captcha"));
-                                match op {
-                                    "pending_finish" => {
-                                        let encrypted = value["encrypted_token"]
-                                            .as_str()
-                                            .ok_or_else(|| {
-                                                "Discord returned an invalid login".to_owned()
-                                            })?;
-                                        return Ok(encrypted.to_owned());
-                                    }
-                                    "pending_login" => {
-                                        if let Some(next) = value["ticket"].as_str() {
-                                            log_msg("auth: Discord issued a new login ticket");
-                                            ticket = next.to_owned();
-                                        }
-                                    }
-                                    "cancel" => return Err("Discord login was cancelled".into()),
-                                    _ => {}
-                                }
-                            }
-                            Some(Ok(Message::Close(_))) | None => {
-                                return Err("Discord QR code expired".into());
-                            }
-                            Some(Err(_)) => {
-                                return Err("Discord login connection ended".into());
-                            }
-                            _ => {}
-                        },
-                    }
-                };
-                log_msg(&format!(
-                    "auth: captcha solution received ({} chars)",
-                    solution.len()
-                ));
+                let sol = page.solution().await?;
+                let sol_len = sol.len();
+                solved = Some((captcha, sol));
+                log_msg(&format!("auth: captcha solution received ({} chars)", sol_len));
                 publish(shared, "auth_qr", &["0".into(), String::new()]);
                 publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
-                solved = Some((captcha, solution));
             }
+            Err(LoginError::Failed(msg)) => return Err(msg),
         }
+        // Send heartbeat while waiting for next loop iteration
+        heartbeat.tick().await;
+        socket
+            .send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
+            .await
+            .map_err(|_| "Discord login connection ended".to_owned())?;
     }
-    unreachable!("the last captcha returns")
-}
-
-async fn pending_finish(
-    socket: &mut Socket,
-    ticket: &mut String,
-    wait: Duration,
-) -> Result<Option<String>, String> {
-    let deadline = tokio::time::sleep(wait);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => return Ok(None),
-            message = socket.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                    let op = value["op"].as_str().unwrap_or_default();
-                    log_msg(&format!("auth: gateway op {op} while finishing login"));
-                    match op {
-                        "pending_finish" => {
-                            let encrypted = value["encrypted_token"]
-                                .as_str()
-                                .ok_or_else(|| "Discord returned an invalid login".to_owned())?;
-                            return Ok(Some(encrypted.to_owned()));
-                        }
-                        "pending_login" => {
-                            if let Some(next) = value["ticket"].as_str() {
-                                log_msg("auth: Discord issued a new login ticket");
-                                *ticket = next.to_owned();
-                            }
-                        }
-                        "cancel" => return Err("Discord login was cancelled".into()),
-                        _ => {}
-                    }
-                }
-                Some(Ok(Message::Close(_))) | None => {
-                    log_msg("auth: Discord closed the login connection");
-                    return Ok(None);
-                }
-                Some(Err(_)) => {
-                    log_msg("auth: Discord login connection dropped");
-                    return Ok(None);
-                }
-                _ => {}
-            },
-        }
-    }
+    unreachable!("last captcha returns")
 }
 
 async fn remote_auth_login(
