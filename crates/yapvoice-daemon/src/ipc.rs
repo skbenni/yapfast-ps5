@@ -180,6 +180,32 @@ fn run(
             });
             vec![Line::reply(seq, true)]
         }
+        #[cfg(feature = "discord-text")]
+        "auth_token" => {
+            let Some(token) = command.args.first().map(|value| unescape(value)) else {
+                return vec![Line::error(seq, "argument", "Discord token is required")];
+            };
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                match crate::discord_text::link_token(shared.clone(), dir, token).await {
+                    Ok(()) => crate::log_msg("auth: token login completed"),
+                    Err(error) => {
+                        crate::log_msg(&format!("auth: token login failed: {error}"));
+                        crate::notify("Yapfast Discord", &error);
+                        shared.publish("auth_error", &[error]);
+                    }
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(not(feature = "discord-text"))]
+        "auth_token" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
+        #[cfg(feature = "discord-text")]
+        "auth_cancel" => {
+            crate::discord_text::cancel_login();
+            vec![Line::reply(seq, true)]
+        }
         #[cfg(not(feature = "discord-text"))]
         "auth_start" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
         #[cfg(feature = "discord-text")]

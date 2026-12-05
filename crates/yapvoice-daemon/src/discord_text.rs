@@ -24,6 +24,7 @@ use rsa::{
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use tokio_tungstenite::{
     connect_async_tls_with_config,
     tungstenite::{
@@ -55,9 +56,53 @@ static LAST_MESSAGE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static ACTIVE_CHANNEL: OnceLock<Mutex<Option<(PathBuf, String)>>> = OnceLock::new();
 static NOTIFIER_STARTED: AtomicBool = AtomicBool::new(false);
 static AUTH_BUSY: AtomicBool = AtomicBool::new(false);
+static AUTH_CANCELLED: AtomicBool = AtomicBool::new(false);
+static AUTH_CANCEL_NOTIFY: OnceLock<Notify> = OnceLock::new();
 static CLIENT_LAUNCH_ID: OnceLock<String> = OnceLock::new();
 static LAUNCH_SIGNATURE: OnceLock<String> = OnceLock::new();
 static HEARTBEAT_SESSION: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+static TEST_SERVER: OnceLock<Option<String>> = OnceLock::new();
+
+fn test_server() -> Option<&'static str> {
+    TEST_SERVER
+        .get_or_init(|| {
+            let value = std::env::var("YAPFAST_DISCORD_TEST_SERVER").ok()?;
+            let mut url = reqwest::Url::parse(value.trim()).ok()?;
+            let host = url.host_str()?;
+            let local = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback());
+            if !local
+                || !matches!(url.scheme(), "http" | "https")
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return None;
+            }
+            url.set_path("");
+            Some(url.to_string().trim_end_matches('/').to_owned())
+        })
+        .as_deref()
+}
+
+fn api_base() -> String {
+    test_server()
+        .map(|server| format!("{server}/api/v9"))
+        .unwrap_or_else(|| API.to_owned())
+}
+
+fn auth_cancel_notify() -> &'static Notify {
+    AUTH_CANCEL_NOTIFY.get_or_init(Notify::new)
+}
+
+pub(crate) fn cancel_login() {
+    if AUTH_BUSY.load(Ordering::SeqCst) {
+        AUTH_CANCELLED.store(true, Ordering::SeqCst);
+        auth_cancel_notify().notify_one();
+    }
+}
 
 fn firefox_version() -> u64 {
     const FIRST: u64 = 155;
@@ -135,7 +180,7 @@ static BUILD_NUMBER: AtomicU64 = AtomicU64::new(0);
 static LEARNED_BUILD: AtomicBool = AtomicBool::new(false);
 
 async fn learn_build_number(client: &Client) {
-    if LEARNED_BUILD.load(Ordering::Relaxed) {
+    if LEARNED_BUILD.load(Ordering::Relaxed) || test_server().is_some() {
         return;
     }
     if let Ok(resp) = client.get("https://discord.com/app").send().await {
@@ -143,8 +188,14 @@ async fn learn_build_number(client: &Client) {
             const KEY: &[u8] = br#""BUILD_NUMBER":""#;
             if let Some(at) = text.as_bytes().windows(KEY.len()).position(|w| w == KEY) {
                 let digits = &text.as_bytes()[at + KEY.len()..];
-                let end = digits.iter().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
-                if let Ok(num) = std::str::from_utf8(&digits[..end]).unwrap_or("").parse::<u64>() {
+                let end = digits
+                    .iter()
+                    .position(|b| !b.is_ascii_digit())
+                    .unwrap_or(digits.len());
+                if let Ok(num) = std::str::from_utf8(&digits[..end])
+                    .unwrap_or("")
+                    .parse::<u64>()
+                {
                     if num > 0 {
                         BUILD_NUMBER.store(num, Ordering::Relaxed);
                         LEARNED_BUILD.store(true, Ordering::Relaxed);
@@ -192,15 +243,19 @@ fn tls_config() -> Result<Arc<ClientConfig>, String> {
 fn http_client() -> Result<Client, String> {
     HTTP.get_or_init(|| {
         reqwest::Client::builder()
-            .https_only(true)
+            .https_only(test_server().is_none())
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(15))
-            .cookie_store(true)
+            .cookie_provider(crate::discord_cookies::jar())
             .use_preconfigured_tls(tls_config()?.as_ref().clone())
             .build()
             .map_err(|_| "HTTPS client initialization failed".to_owned())
     })
     .clone()
+}
+
+pub(crate) fn init_cookies(dir: &Path) {
+    crate::discord_cookies::keep_in(dir.join("discord-cookies.json"), test_server().is_some());
 }
 
 fn discord_token(dir: &Path) -> Result<String, String> {
@@ -288,6 +343,7 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
         log_msg("auth: link already in progress, ignoring duplicate");
         return Ok(());
     }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
     let _guard = AuthGuard;
     log_msg("auth: starting Discord QR link");
     publish(&shared, "auth_status", &["CONNECTING".into()]);
@@ -301,7 +357,16 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
         .to_public_key()
         .to_public_key_der()
         .map_err(|_| "Could not encode Discord login key".to_owned())?;
-    let mut request = REMOTE_AUTH
+    let remote_auth_url = match test_server() {
+        Some(server) => format!(
+            "{}/remote-auth/?v=2",
+            server
+                .replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1)
+        ),
+        None => REMOTE_AUTH.to_owned(),
+    };
+    let mut request = remote_auth_url
         .into_client_request()
         .map_err(|_| "Could not prepare Discord login connection".to_owned())?;
     request.headers_mut().insert(
@@ -313,7 +378,11 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
         header::ORIGIN,
         HeaderValue::from_static("https://discord.com"),
     );
-    let connector = Connector::Rustls(tls_config()?);
+    let connector = if request.uri().scheme_str() == Some("ws") {
+        Connector::Plain
+    } else {
+        Connector::Rustls(tls_config()?)
+    };
     let (mut socket, _) = connect_async_tls_with_config(request, None, false, Some(connector))
         .await
         .map_err(|_| "Could not connect to Discord login service".to_owned())?;
@@ -322,6 +391,9 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
 
     loop {
         let next = tokio::select! {
+            _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+                return Err("Discord login was cancelled".into());
+            }
             _ = heartbeat.tick() => {
                 socket.send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
                     .await.map_err(|_| "Discord login connection ended".to_owned())?;
@@ -415,6 +487,89 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     }
 }
 
+pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Result<(), String> {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("Discord login is already running".into());
+    }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
+    let _guard = AuthGuard;
+    let token = input.trim().trim_matches(['"', '\'']).trim();
+    if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+        return Err("That doesn't look like a Discord token".into());
+    }
+    let token = token.to_owned();
+    log_msg("auth: validating pasted Discord token");
+    publish(&shared, "auth_status", &["CHECKING TOKEN".into()]);
+    let client = http_client()?;
+    learn_build_number(&client).await;
+    validate_token(&client, &shared, &token).await?;
+    save_token(&dir, &token)?;
+    start_notification_poller(shared.clone());
+    publish(&shared, "auth_qr", &["0".into(), String::new()]);
+    publish(&shared, "auth_status", &["LINKED".into()]);
+    notify("Yapfast", "Discord account linked");
+    Ok(())
+}
+
+async fn validate_token(client: &Client, shared: &Shared, token: &str) -> Result<(), String> {
+    const TRIES: usize = 3;
+    let mut solved: Option<(Captcha, String)> = None;
+    for shown in 0..=TRIES {
+        let mut request = client
+            .get(format!("{}/users/@me", api_base()))
+            .header("Authorization", token)
+            .header("X-Super-Properties", super_properties())
+            .header("X-Discord-Locale", "en-US")
+            .header("X-Discord-Timezone", get_timezone())
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        if let Some((captcha, solution)) = &solved {
+            for (name, value) in captcha.headers(solution) {
+                request = request.header(name, value);
+            }
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| "Could not reach Discord to check the token".to_owned())?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|_| "Discord returned an unreadable token response".to_owned())?;
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(());
+        }
+        if let Some(captcha) = Captcha::from_body(&value) {
+            if shown == TRIES {
+                return Err("Discord did not accept the captcha. Try again.".into());
+            }
+            let page = Page::serve(&captcha).await?;
+            publish_qr(shared, &page.url)?;
+            publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
+            let solution = tokio::select! {
+                solution = page.solution() => solution?,
+                _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+                    return Err("Discord login was cancelled".into());
+                }
+            };
+            solved = Some((captcha, solution));
+            publish(shared, "auth_qr", &["0".into(), String::new()]);
+            publish(shared, "auth_status", &["CHECKING TOKEN".into()]);
+            continue;
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("Discord didn't accept that token".into());
+        }
+        let message = value["message"].as_str().unwrap_or("no details");
+        return Err(format!(
+            "Discord couldn't check the token: {message} (HTTP {})",
+            status.as_u16()
+        ));
+    }
+    unreachable!("last captcha returns")
+}
+
 pub(crate) fn start_notification_poller(shared: Arc<Shared>) {
     if NOTIFIER_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -447,7 +602,7 @@ async fn trade_ticket(
     heartbeat: &mut tokio::time::Interval,
     shared: &Shared,
 ) -> Result<String, String> {
-    const TRIES: usize = 10;
+    const TRIES: usize = 3;
     let mut solved: Option<(Captcha, String)> = None;
     for shown in 0..=TRIES {
         let solution = solved.as_ref().map(|(c, s)| (c, s.as_str()));
@@ -462,21 +617,37 @@ async fn trade_ticket(
                 publish_qr(shared, &page.url)?;
                 publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
                 notify("Yapfast", "Solve the Discord captcha on your phone");
-                let sol = page.solution().await?;
+                let solution = page.solution();
+                tokio::pin!(solution);
+                let mut open = true;
+                let sol = loop {
+                    tokio::select! {
+                        _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+                            return Err("Discord login was cancelled".into());
+                        }
+                        solution = &mut solution => break solution?,
+                        _ = heartbeat.tick(), if open => {
+                            open = socket
+                                .send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
+                                .await
+                                .is_ok();
+                        }
+                        message = socket.next(), if open => {
+                            open = matches!(message, Some(Ok(_)));
+                        }
+                    }
+                };
                 let sol_len = sol.len();
                 solved = Some((captcha, sol));
-                log_msg(&format!("auth: captcha solution received ({} chars)", sol_len));
+                log_msg(&format!(
+                    "auth: captcha solution received ({} chars)",
+                    sol_len
+                ));
                 publish(shared, "auth_qr", &["0".into(), String::new()]);
                 publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
             }
             Err(LoginError::Failed(msg)) => return Err(msg),
         }
-        // Send heartbeat while waiting for next loop iteration
-        heartbeat.tick().await;
-        socket
-            .send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
-            .await
-            .map_err(|_| "Discord login connection ended".to_owned())?;
     }
     unreachable!("last captcha returns")
 }
@@ -488,12 +659,11 @@ async fn remote_auth_login(
     let client = http_client().map_err(LoginError::Failed)?;
     let body = json!({"ticket": ticket});
     let mut request = client
-        .post(format!("{API}/users/@me/remote-auth/login"))
+        .post(format!("{}/users/@me/remote-auth/login", api_base()))
         .header("X-Super-Properties", super_properties())
         .header("X-Discord-Locale", "en-US")
         .header("X-Discord-Timezone", get_timezone())
         .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .header(header::ORIGIN, "https://discord.com")
         .json(&body);
     if let Some((captcha, solution)) = solved {
         for (name, value) in captcha.headers(solution) {
@@ -529,7 +699,7 @@ async fn remote_auth_login(
         let message = value["message"]
             .as_str()
             .filter(|message| !message.is_empty())
-            .unwrap_or_else(|| {
+            .unwrap_or({
                 if text.is_empty() {
                     "no details"
                 } else {
@@ -723,7 +893,7 @@ async fn request(
     body: Option<Value>,
 ) -> Result<Value, String> {
     let mut builder = http_client()?
-        .request(method, format!("{API}{path}"))
+        .request(method, format!("{}{path}", api_base()))
         .header("Authorization", token)
         .header("X-Super-Properties", super_properties())
         .header("X-Discord-Locale", "en-US")
