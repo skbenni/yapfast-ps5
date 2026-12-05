@@ -346,9 +346,36 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     AUTH_CANCELLED.store(false, Ordering::SeqCst);
     let _guard = AuthGuard;
     log_msg("auth: starting Discord QR link");
-    publish(&shared, "auth_status", &["CONNECTING".into()]);
     let client = http_client().map_err(|e| e.to_string())?;
     learn_build_number(&client).await;
+    const QR_RESTARTS: usize = 2;
+    for restart in 0..=QR_RESTARTS {
+        match qr_login_attempt(shared.clone(), &dir).await? {
+            QrAttempt::Linked => return Ok(()),
+            QrAttempt::RestartQr if restart < QR_RESTARTS => {
+                log_msg(
+                    "auth: Discord invalidated the ticket after captcha; restarting with a new QR",
+                );
+                publish(&shared, "auth_status", &["RESTARTING QR LOGIN".into()]);
+                notify("Yapfast", "Scan the new Discord QR code to finish linking");
+            }
+            QrAttempt::RestartQr => {
+                return Err(
+                    "Discord rejected the ticket after captcha. Start a new QR login.".into(),
+                );
+            }
+        }
+    }
+    unreachable!("QR restart loop returns")
+}
+
+enum QrAttempt {
+    Linked,
+    RestartQr,
+}
+
+async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, String> {
+    publish(&shared, "auth_status", &["CONNECTING".into()]);
     let key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048))
         .await
         .map_err(|_| "Could not create Discord login key".to_owned())?
@@ -455,7 +482,15 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a login ticket".to_owned())?;
                 log_msg("auth: trading login ticket");
-                let encrypted = trade_ticket(ticket, &mut socket, &mut heartbeat, &shared).await?;
+                let encrypted =
+                    match trade_ticket(ticket, &mut socket, &mut heartbeat, &shared).await? {
+                        TicketTrade::Token(encrypted) => encrypted,
+                        TicketTrade::RestartQr => {
+                            let _ = socket.close(None).await;
+                            publish(&shared, "auth_qr", &["0".into(), String::new()]);
+                            return Ok(QrAttempt::RestartQr);
+                        }
+                    };
                 log_msg("auth: login token received");
                 let token = String::from_utf8(encrypted_bytes(&key, &Value::String(encrypted))?)
                     .map_err(|_| "Discord returned an invalid login".to_owned())?;
@@ -463,23 +498,23 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                     return Err("Discord returned an invalid login".into());
                 }
                 let _ = socket.close(None).await;
-                save_token(&dir, &token)?;
+                save_token(dir, &token)?;
                 start_notification_poller(shared.clone());
                 publish(&shared, "auth_qr", &["0".into(), String::new()]);
                 publish(&shared, "auth_status", &["LINKED".into()]);
                 notify("Yapfast", "Discord account linked");
-                return Ok(());
+                return Ok(QrAttempt::Linked);
             }
             "pending_finish" => {
                 let token = String::from_utf8(encrypted_bytes(&key, &message["encrypted_token"])?)
                     .map_err(|_| "Discord returned an invalid login".to_owned())?;
                 let _ = socket.close(None).await;
-                save_token(&dir, &token)?;
+                save_token(dir, &token)?;
                 start_notification_poller(shared.clone());
                 publish(&shared, "auth_qr", &["0".into(), String::new()]);
                 publish(&shared, "auth_status", &["LINKED".into()]);
                 notify("Yapfast", "Discord account linked");
-                return Ok(());
+                return Ok(QrAttempt::Linked);
             }
             "cancel" => return Err("Discord login was cancelled".into()),
             _ => {}
@@ -593,7 +628,13 @@ pub(crate) fn start_notification_poller(shared: Arc<Shared>) {
 
 enum LoginError {
     Captcha(Captcha),
+    InvalidTicket,
     Failed(String),
+}
+
+enum TicketTrade {
+    Token(String),
+    RestartQr,
 }
 
 async fn trade_ticket(
@@ -601,13 +642,19 @@ async fn trade_ticket(
     socket: &mut Socket,
     heartbeat: &mut tokio::time::Interval,
     shared: &Shared,
-) -> Result<String, String> {
+) -> Result<TicketTrade, String> {
     const TRIES: usize = 3;
     let mut solved: Option<(Captcha, String)> = None;
     for shown in 0..=TRIES {
         let solution = solved.as_ref().map(|(c, s)| (c, s.as_str()));
         match remote_auth_login(ticket, solution).await {
-            Ok(encrypted) => return Ok(encrypted),
+            Ok(encrypted) => return Ok(TicketTrade::Token(encrypted)),
+            Err(LoginError::InvalidTicket) if solved.is_some() => {
+                return Ok(TicketTrade::RestartQr);
+            }
+            Err(LoginError::InvalidTicket) => {
+                return Err("Discord rejected the login ticket before captcha".into());
+            }
             Err(LoginError::Captcha(captcha)) => {
                 if shown == TRIES {
                     return Err("Discord did not accept the captcha. Try again.".into());
@@ -695,6 +742,9 @@ async fn remote_auth_login(
                 captcha.session_id.is_some()
             ));
             return Err(LoginError::Captcha(captcha));
+        }
+        if status == StatusCode::NOT_FOUND && value["code"].as_u64() == Some(20042) {
+            return Err(LoginError::InvalidTicket);
         }
         let message = value["message"]
             .as_str()

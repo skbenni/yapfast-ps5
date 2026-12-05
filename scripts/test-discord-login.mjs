@@ -154,9 +154,24 @@ try {
   assert.equal(result.status, 204);
   await event("auth_status", "LINKED");
 
+  await post("/_control/qr-captcha?reject");
+  await command("auth_start");
+  await event("auth_status", "SCAN WITH DISCORD MOBILE");
+  await post("/_control/qr-scan");
+  await post("/_control/qr-confirm");
+  await event("auth_status", "SOLVE CAPTCHA ON PHONE");
+  page = await captchaPageUrl();
+  result = await fetch(page, { method: "POST", body: "solved" });
+  assert.equal(result.status, 204);
+  await event("auth_status", "RESTARTING QR LOGIN");
+  await event("auth_status", "SCAN WITH DISCORD MOBILE");
+  await post("/_control/qr-scan");
+  await post("/_control/qr-confirm");
+  await event("auth_status", "LINKED");
+
   const saved = (await readFile(path.join(dataDir, "discord-token"), "utf8")).trim();
   assert.equal(saved, "yapfast-test-token");
-  console.log("PC test passed: token acceptance/rejection and two-captcha QR ticket exchange.");
+  console.log("PC test passed: token checks, multi-captcha exchange, and QR restart after code 20042.");
 } finally {
   socket?.destroy();
   for (const child of children) {

@@ -97,7 +97,8 @@ Trigger it with a push, a tag, or **Actions -> yapfast-ps5 -> Run workflow**.
 
 For Windows PC login checks, set `YAPFAST_UPSTREAM_ROOT` to a current Yapfast
 checkout and run `node scripts/test-discord-login.mjs`. It tests token acceptance
-and rejection plus a two-captcha QR exchange against the upstream fake server.
+and rejection, a two-captcha QR exchange, and a fresh QR after code 20042 against
+the upstream fake server.
 Run `node scripts/pc-discord-login.mjs` for a real QR login; it opens the QR and
 any requested captcha in the PC browser.
 
@@ -133,7 +134,8 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
    channel. Token login checks the pasted token with Discord before saving it;
    using a copied token can sign the other app or browser session out. The daemon
    keeps the linked session in `/data/yapfast/discord-token` with owner-only
-   access.
+   access. If a captcha invalidates a QR ticket, the daemon automatically shows
+   a fresh QR while retaining Discord's device cookies.
 
 The CI package uses the Games category. The app does not upload or start the
 daemon itself. The Media-category metadata remains in
