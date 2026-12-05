@@ -7,8 +7,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 extern "C" int open(const char *path, int flags, ...);
 
@@ -121,6 +123,12 @@ std::string escape(const std::string &value)
     return out;
 }
 
+void wipe(std::string &value)
+{
+    std::fill(value.begin(), value.end(), '\0');
+    value.clear();
+}
+
 int connect_to(unsigned short port)
 {
     int descriptor = socket(AF_INET, SOCK_STREAM, 0);
@@ -170,6 +178,10 @@ bool send_all(int descriptor, const char *data, std::size_t size)
 Client::~Client()
 {
     disconnect();
+    for (std::string &command : pending_)
+    {
+        wipe(command);
+    }
 }
 
 void Client::poll()
@@ -223,7 +235,7 @@ void Client::send_line(const std::string &line)
 
 void Client::pump_commands()
 {
-    for (const std::string &command : pending_)
+    for (std::string &command : pending_)
     {
         send_line(command);
         if (fd_ < 0)
@@ -233,6 +245,10 @@ void Client::pump_commands()
     }
     if (fd_ >= 0)
     {
+        for (std::string &command : pending_)
+        {
+            wipe(command);
+        }
         pending_.clear();
     }
 }
@@ -300,6 +316,7 @@ void Client::handle_line(const std::string &line)
     else if (verb == "auth_status" && tokens.size() >= 4)
     {
         snapshot_.auth_status = unescape(tokens[3]);
+        snapshot_.last_error.clear();
         snapshot_.discord_linked = snapshot_.auth_status == "LINKED";
         if (snapshot_.discord_linked)
         {
@@ -309,6 +326,12 @@ void Client::handle_line(const std::string &line)
     else if ((verb == "auth_error" || verb == "text_error") && tokens.size() >= 4)
     {
         snapshot_.last_error = unescape(tokens[3]);
+        if (verb == "auth_error")
+        {
+            snapshot_.auth_status = "FAILED";
+            snapshot_.qr_width = 0;
+            snapshot_.qr_bits.clear();
+        }
     }
     else if (verb == "guilds_begin")
     {
@@ -436,7 +459,32 @@ void Client::set_volume(unsigned long long user, int volume)
 
 void Client::link_discord()
 {
+    snapshot_.last_error.clear();
+    snapshot_.auth_status.clear();
+    snapshot_.qr_width = 0;
+    snapshot_.qr_bits.clear();
     pending_.push_back("C " + std::to_string(seq_++) + " auth_start");
+}
+
+void Client::link_discord_token(const std::string &token)
+{
+    snapshot_.last_error.clear();
+    snapshot_.auth_status = "CHECKING TOKEN";
+    snapshot_.qr_width = 0;
+    snapshot_.qr_bits.clear();
+    std::string escaped = escape(token);
+    std::string command = "C " + std::to_string(seq_++) + " auth_token ";
+    command += escaped;
+    wipe(escaped);
+    pending_.push_back(std::move(command));
+}
+
+void Client::cancel_discord_link()
+{
+    snapshot_.auth_status.clear();
+    snapshot_.qr_width = 0;
+    snapshot_.qr_bits.clear();
+    pending_.push_back("C " + std::to_string(seq_++) + " auth_cancel");
 }
 
 void Client::request_guilds()

@@ -57,7 +57,9 @@ pub struct Page {
 
 impl Page {
     pub async fn serve(captcha: &Captcha) -> Result<Self, String> {
-        let listener = TcpListener::bind(("0.0.0.0", 0))
+        let on_console = std::path::Path::new("/data").is_dir();
+        let host = if on_console { "0.0.0.0" } else { "127.0.0.1" };
+        let listener = TcpListener::bind((host, 0))
             .await
             .map_err(|_| "Could not show the captcha".to_owned())?;
         let port = listener
@@ -65,7 +67,12 @@ impl Page {
             .map_err(|_| "Could not show the captcha".to_owned())?
             .port();
         let path = format!("/captcha/{}", uuid(0).replace('-', ""));
-        let url = format!("http://{}:{port}{path}", local_ip());
+        let address = if on_console {
+            local_ip()
+        } else {
+            "127.0.0.1".to_owned()
+        };
+        let url = format!("http://{address}:{port}{path}");
         Ok(Self {
             html: page(captcha),
             url,
@@ -226,9 +233,8 @@ fn page(captcha: &Captcha) -> String {
   const rqdata = {rqdata};
   const note = document.getElementById("note");
   function ready() {{
-    const options = {{ sitekey, theme: "dark", callback: solved }};
-    if (rqdata) options.rqdata = rqdata;
-    const id = hcaptcha.render("captcha", options);
+    const id = hcaptcha.render("captcha", {{ sitekey, theme: "dark", callback: solved }});
+    if (rqdata) hcaptcha.setData(id, {{ rqdata }});
   }}
   async function solved(solution) {{
     note.textContent = "Sending it to Yapfast...";

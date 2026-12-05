@@ -54,16 +54,24 @@ enum class Page
     Link
 };
 
+enum class LoginView
+{
+    Choose,
+    Qr
+};
+
 enum class KeyboardMode
 {
     VoiceIds,
-    Message
+    Message,
+    Token
 };
 
 yap::Client *g_client = nullptr;
 yap::Pad g_pad;
 Screen g_screen = Screen::Main;
 Page g_page = Page::Chat;
+LoginView g_login_view = LoginView::Choose;
 KeyboardMode g_keyboard_mode = KeyboardMode::VoiceIds;
 int g_focus = 1;
 int g_server_row = 0;
@@ -71,6 +79,9 @@ int g_channel_row = 0;
 std::string g_selected_server;
 std::string g_selected_text_channel;
 std::string g_chat_draft;
+std::string g_discord_token;
+bool g_token_lowercase = true;
+int g_login_choice = 0;
 unsigned long long g_last_history_request = 0;
 int g_selected = 0;
 int g_field = 0;
@@ -90,6 +101,13 @@ void set_notice(const char *text)
 {
     g_notice = text;
     g_notice_until = now_ms() + 3000;
+}
+
+void show_login_options()
+{
+    g_page = Page::Link;
+    g_login_view = LoginView::Choose;
+    g_login_choice = 0;
 }
 
 std::string uppercase(std::string value)
@@ -333,7 +351,7 @@ void draw_channel_sidebar(Canvas &canvas, const yap::Snapshot &state)
     canvas.rectangle(106, 148, 294, 52, link_selected ? kPanelBright : kSidebar);
     canvas.rectangle(124, 170, 20, 4, link_selected ? kText : kAccent);
     canvas.rectangle(132, 162, 4, 20, link_selected ? kText : kAccent);
-    canvas.text(160, 163, state.discord_linked ? "DISCORD LINKED" : "LINK DISCORD QR", 2,
+    canvas.text(160, 163, state.discord_linked ? "DISCORD LINKED" : "DISCORD LOGIN", 2,
                 link_selected ? kText : kDim);
 
     canvas.rectangle(112, 218, 282, 3, kPanelBright);
@@ -378,7 +396,7 @@ void draw_chat_view(Canvas &canvas, const yap::Snapshot &state)
         canvas.circle(960, 390, 30, kBlue);
         canvas.text(950, 380, "Y", 4, kText);
         canvas.text(690, 460, "LINK DISCORD TO LOAD SERVERS", 3, kText);
-        canvas.text(640, 510, "SELECT ADD SERVER AND SCAN THE QR CODE", 2, kDim);
+        canvas.text(640, 510, "SELECT DISCORD LOGIN TO CHOOSE TOKEN OR QR", 2, kDim);
     }
     else if (g_selected_text_channel.empty())
     {
@@ -418,12 +436,40 @@ void draw_chat_view(Canvas &canvas, const yap::Snapshot &state)
 void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
 {
     canvas.rectangle(420, 128, 1080, 792, kChat);
-    canvas.text(470, 170, "LINK DISCORD", 5, kText);
+    if (g_login_view == LoginView::Choose)
+    {
+        canvas.text(470, 170, "DISCORD LOGIN", 5, kText);
+        canvas.text(470, 248, "CHOOSE A SIGN-IN METHOD", 3, kDim);
+        const bool qr_selected = g_login_choice == 0;
+        canvas.rectangle(520, 340, 880, 92, qr_selected ? kBlue : kPanel);
+        canvas.text(570, 370, "QR CODE", 4, qr_selected ? kText : kDim);
+        canvas.text(1040, 376, "SCAN WITH DISCORD MOBILE", 2, qr_selected ? kText : kDim);
+        const bool token_selected = g_login_choice == 1;
+        canvas.rectangle(520, 462, 880, 92, token_selected ? kBlue : kPanel);
+        canvas.text(570, 492, "TOKEN", 4, token_selected ? kText : kDim);
+        canvas.text(1040, 498, "PASTE A DISCORD TOKEN", 2, token_selected ? kText : kDim);
+        canvas.text(600, 650, "QR IS RECOMMENDED; TOKEN MAY END YOUR OTHER SESSION", 2, kAmber);
+        canvas.text(710, 710, "UP DOWN SELECT   CROSS CONTINUE   CIRCLE BACK", 2, kDim);
+        if (!state.auth_status.empty())
+        {
+            const std::string status = uppercase(state.auth_status);
+            canvas.text(760, 780, status.c_str(), 3, kAccent);
+        }
+        return;
+    }
+
+    const bool captcha = state.auth_status == "SOLVE CAPTCHA ON PHONE" ||
+                         state.auth_status == "CHECKING CAPTCHA";
+    canvas.text(470, 170, captcha ? "DISCORD CAPTCHA" : "LINK DISCORD BY QR", 5, kText);
     if (state.qr_width == 0 || state.qr_bits.size() < state.qr_width * state.qr_width)
     {
         canvas.text(500, 300, state.auth_status.empty() ? "PREPARING LOGIN" : uppercase(state.auth_status),
                     3, kAmber);
-        canvas.text(500, 360, "USE YOUR DISCORD MOBILE APP TO SCAN THE QR", 2, kDim);
+        const bool waiting = state.auth_status == "CHECKING TOKEN" ||
+                             state.auth_status == "CHECKING CAPTCHA" ||
+                             state.auth_status == "CONNECTING";
+        canvas.text(500, 360, waiting ? "WAITING FOR DISCORD" : "USE YOUR DISCORD MOBILE APP TO SCAN THE QR",
+                    2, kDim);
         return;
     }
 
@@ -464,6 +510,16 @@ void draw_notice(Canvas &canvas, const yap::Snapshot &state)
 
 void type_char(char value)
 {
+    if (g_keyboard_mode == KeyboardMode::Token)
+    {
+        const bool allowed = std::isalnum(static_cast<unsigned char>(value)) != 0 ||
+                             std::strchr("._-", value) != nullptr;
+        if (allowed && g_discord_token.size() < 4096)
+        {
+            g_discord_token.push_back(value);
+        }
+        return;
+    }
     if (g_keyboard_mode == KeyboardMode::Message)
     {
         const bool allowed = std::isalnum(static_cast<unsigned char>(value)) != 0 ||
@@ -500,6 +556,15 @@ void type_char(char value)
 
 void pop_char()
 {
+    if (g_keyboard_mode == KeyboardMode::Token)
+    {
+        if (!g_discord_token.empty())
+        {
+            g_discord_token.back() = '\0';
+            g_discord_token.pop_back();
+        }
+        return;
+    }
     if (g_keyboard_mode == KeyboardMode::Message)
     {
         if (!g_chat_draft.empty())
@@ -512,6 +577,27 @@ void pop_char()
     {
         g_fields[g_field].pop_back();
     }
+}
+
+void clear_discord_token()
+{
+    std::fill(g_discord_token.begin(), g_discord_token.end(), '\0');
+    g_discord_token.clear();
+}
+
+void submit_discord_token(yap::Client &client)
+{
+    if (g_discord_token.empty())
+    {
+        set_notice("ENTER A DISCORD TOKEN");
+        return;
+    }
+    client.link_discord_token(g_discord_token);
+    clear_discord_token();
+    g_keyboard_mode = KeyboardMode::VoiceIds;
+    g_screen = Screen::Main;
+    g_page = Page::Link;
+    g_login_view = LoginView::Choose;
 }
 
 void join_typed(yap::Client &client)
@@ -550,22 +636,41 @@ void send_typed_message(yap::Client &client)
 void draw_keyboard(Canvas &canvas)
 {
     const bool message = g_keyboard_mode == KeyboardMode::Message;
-    const char *actions[5] = {"SPACE", "BACK", "CLEAR", "CANCEL", message ? "SEND" : "JOIN"};
+    const bool token = g_keyboard_mode == KeyboardMode::Token;
+    const char *actions[5] = {
+        message ? "SPACE" : token ? (g_token_lowercase ? "UPPER" : "LOWER") : "SPACE",
+        "BACK", "CLEAR", "CANCEL", message ? "SEND" : token ? "LINK" : "JOIN"};
     canvas.clear(kBackground);
     canvas.rectangle(100, 220, 1720, 760, kPanel);
-    canvas.text(140, 246, message ? "WRITE MESSAGE" : "JOIN BY ID", 4, kText);
+    canvas.text(140, 246, message ? "WRITE MESSAGE" : token ? "DISCORD TOKEN" : "JOIN BY ID", 4,
+                kText);
     canvas.text(140, 300, "TYPE WITH THE D PAD AND CROSS", 2, kDim);
 
-    if (message)
+    if (message || token)
     {
-        canvas.rectangle(140, 340, 1640, 82, kAccent);
+        canvas.rectangle(140, 340, 1640, 82, token ? kBlue : kAccent);
         canvas.rectangle(144, 344, 1632, 74, color(20, 20, 26));
-        std::string value = g_chat_draft;
+        std::string value;
+        if (token)
+        {
+            const std::size_t visible = std::min<std::size_t>(g_discord_token.size(), 96);
+            value.assign(visible, '*');
+            value += "  ";
+            value += std::to_string(g_discord_token.size());
+            value += " CHARS";
+        }
+        else
+        {
+            value = g_chat_draft;
+        }
         if (value.size() > 96)
         {
             value = value.substr(value.size() - 96);
         }
-        value.push_back('_');
+        if (!token)
+        {
+            value.push_back('_');
+        }
         canvas.text(160, 366, value.c_str(), 3, kText);
     }
     else
@@ -595,7 +700,14 @@ void draw_keyboard(Canvas &canvas)
             const unsigned x = 156 + static_cast<unsigned>(col) * 162;
             const bool selected = g_row == row && g_col == col;
             canvas.rectangle(x, y, 150, 74, selected ? kAccent : kPanelBright);
-            const char glyph[2] = {kRows[row][col], '\0'};
+            char value = kRows[row][col];
+            if (token && std::isalpha(static_cast<unsigned char>(value)) != 0)
+            {
+                value = static_cast<char>(g_token_lowercase
+                                              ? std::tolower(static_cast<unsigned char>(value))
+                                              : std::toupper(static_cast<unsigned char>(value)));
+            }
+            const char glyph[2] = {value, '\0'};
             canvas.text(x + 58, y + 20, glyph, 5, selected ? kBackground : kText);
         }
     }
@@ -610,8 +722,10 @@ void draw_keyboard(Canvas &canvas)
         x += width + 20;
     }
 
-    canvas.text(140, 966, message ? "CROSS TYPE   SQUARE BACK   OPTIONS SEND   CIRCLE CANCEL"
-                                   : "L1/R1 FIELD   CROSS TYPE   SQUARE BACK   OPTIONS JOIN   CIRCLE CLOSE",
+    canvas.text(140, 966,
+                message ? "CROSS TYPE   SQUARE BACK   OPTIONS SEND   CIRCLE CANCEL"
+                : token ? "CROSS TYPE   SQUARE BACK   OPTIONS LINK   CIRCLE CANCEL"
+                        : "L1/R1 FIELD   CROSS TYPE   SQUARE BACK   OPTIONS JOIN   CIRCLE CLOSE",
                 2, kDim);
 }
 
@@ -646,13 +760,39 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
 {
     if (g_page == Page::Link)
     {
-        if (edges.circle)
+        if (g_login_view == LoginView::Choose)
         {
-            g_page = Page::Chat;
+            if (edges.up || edges.down)
+            {
+                g_login_choice = 1 - g_login_choice;
+            }
+            if (edges.cross && g_login_choice == 0)
+            {
+                g_login_view = LoginView::Qr;
+                client.link_discord();
+            }
+            else if (edges.cross)
+            {
+                clear_discord_token();
+                g_token_lowercase = true;
+                g_keyboard_mode = KeyboardMode::Token;
+                g_screen = Screen::Keyboard;
+                g_row = 0;
+                g_col = 0;
+            }
+            if (edges.circle && state.auth_status == "CHECKING TOKEN")
+            {
+                client.cancel_discord_link();
+            }
+            else if (edges.circle)
+            {
+                g_page = Page::Chat;
+            }
         }
-        if (edges.cross && state.qr_width == 0)
+        else if (edges.circle)
         {
-            client.link_discord();
+            client.cancel_discord_link();
+            g_login_view = LoginView::Choose;
         }
         return;
     }
@@ -707,8 +847,7 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
             }
             else if (!state.discord_linked)
             {
-                g_page = Page::Link;
-                client.link_discord();
+                show_login_options();
             }
             else
             {
@@ -721,8 +860,7 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
             const std::size_t count = std::min<std::size_t>(state.channels.size(), 12);
             if (!state.discord_linked && count == 0)
             {
-                g_page = Page::Link;
-                client.link_discord();
+                show_login_options();
             }
             else if (static_cast<std::size_t>(g_channel_row) < count)
             {
@@ -807,8 +945,7 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
         }
         else if (g_page == Page::Chat && !state.discord_linked)
         {
-            g_page = Page::Link;
-            client.link_discord();
+            show_login_options();
         }
         else if (g_page == Page::Voice)
         {
@@ -827,6 +964,7 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
 
 void handle_keyboard(const yap::PadState &edges, yap::Client &client)
 {
+    const bool token = g_keyboard_mode == KeyboardMode::Token;
     if (g_keyboard_mode == KeyboardMode::VoiceIds && edges.l1)
     {
         g_field = (g_field + 2) % 3;
@@ -863,12 +1001,20 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
     {
         g_screen = Screen::Main;
         g_keyboard_mode = KeyboardMode::VoiceIds;
+        if (g_login_view == LoginView::Choose)
+        {
+            clear_discord_token();
+        }
     }
     if (edges.options)
     {
         if (g_keyboard_mode == KeyboardMode::Message)
         {
             send_typed_message(client);
+        }
+        else if (g_keyboard_mode == KeyboardMode::Token)
+        {
+            submit_discord_token(client);
         }
         else
         {
@@ -881,13 +1027,25 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
     }
     if (g_row < 4)
     {
-        type_char(kRows[g_row][g_col]);
+        char value = kRows[g_row][g_col];
+        if (g_keyboard_mode == KeyboardMode::Token &&
+            std::isalpha(static_cast<unsigned char>(value)) != 0)
+        {
+            value = static_cast<char>(g_token_lowercase
+                                          ? std::tolower(static_cast<unsigned char>(value))
+                                          : std::toupper(static_cast<unsigned char>(value)));
+        }
+        type_char(value);
         return;
     }
     switch (g_col)
     {
     case 0:
-        if (g_keyboard_mode == KeyboardMode::Message || g_field == 2)
+        if (g_keyboard_mode == KeyboardMode::Token)
+        {
+            g_token_lowercase = !g_token_lowercase;
+        }
+        else if (g_keyboard_mode == KeyboardMode::Message || g_field == 2)
         {
             type_char(' ');
         }
@@ -900,6 +1058,10 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
         {
             g_chat_draft.clear();
         }
+        else if (g_keyboard_mode == KeyboardMode::Token)
+        {
+            clear_discord_token();
+        }
         else
         {
             g_fields[g_field].clear();
@@ -908,11 +1070,21 @@ void handle_keyboard(const yap::PadState &edges, yap::Client &client)
     case 3:
         g_screen = Screen::Main;
         g_keyboard_mode = KeyboardMode::VoiceIds;
+        if (token)
+        {
+            clear_discord_token();
+            g_page = Page::Link;
+            g_login_view = LoginView::Choose;
+        }
         break;
     case 4:
         if (g_keyboard_mode == KeyboardMode::Message)
         {
             send_typed_message(client);
+        }
+        else if (g_keyboard_mode == KeyboardMode::Token)
+        {
+            submit_discord_token(client);
         }
         else
         {
@@ -932,6 +1104,18 @@ void draw_scene(Canvas &canvas) noexcept
     }
     g_client->poll();
     const yap::Snapshot state = g_client->snapshot();
+    if (g_page == Page::Link && state.qr_width > 0)
+    {
+        g_login_view = LoginView::Qr;
+    }
+    if (g_page == Page::Link && state.auth_status == "CHECKING TOKEN" && state.qr_width == 0)
+    {
+        g_login_view = LoginView::Choose;
+    }
+    if (g_page == Page::Link && state.auth_status == "FAILED" && g_screen == Screen::Main)
+    {
+        g_login_view = LoginView::Choose;
+    }
     if (g_page == Page::Link && state.discord_linked)
     {
         g_page = Page::Chat;

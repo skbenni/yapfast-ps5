@@ -95,6 +95,12 @@ It runs, in order:
 
 Trigger it with a push, a tag, or **Actions -> yapfast-ps5 -> Run workflow**.
 
+For Windows PC login checks, set `YAPFAST_UPSTREAM_ROOT` to a current Yapfast
+checkout and run `node scripts/test-discord-login.mjs`. It tests token acceptance
+and rejection plus a two-captcha QR exchange against the upstream fake server.
+Run `node scripts/pc-discord-login.mjs` for a real QR login; it opens the QR and
+any requested captcha in the PC browser.
+
 Locally, on Linux/WSL:
 
 ```bash
@@ -122,9 +128,12 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
    needed.
 4. Start the app. It connects to `127.0.0.1:17777` when the daemon is running;
    otherwise it opens with the daemon offline.
-5. In the server rail, choose **LINK DISCORD**, scan the QR code with the
-   Discord mobile app, then select a server and text channel. The daemon keeps
-   the linked session in `/data/yapfast/discord-token` with owner-only access.
+5. In the server rail, choose **DISCORD LOGIN** and select QR or token. QR is
+   recommended: scan with the Discord mobile app, then select a server and text
+   channel. Token login checks the pasted token with Discord before saving it;
+   using a copied token can sign the other app or browser session out. The daemon
+   keeps the linked session in `/data/yapfast/discord-token` with owner-only
+   access.
 
 The CI package uses the Games category. The app does not upload or start the
 daemon itself. The Media-category metadata remains in
@@ -140,6 +149,9 @@ ShadowMountPlus registers and launches the native app.
 - Cross selects. Options opens the on-screen keyboard for guild/channel IDs and
   an optional name (L1/R1 changes field, Square backspace, Options joins).
 - Square mutes, Circle leaves and Triangle joins the last voice channel.
+- The Discord login screen offers QR login or a pasted token; the token keyboard
+  uses **UPPER/LOWER** to switch letter case, **Square** to delete, and **Options**
+  or **LINK** to submit.
 - Guild and channel IDs are available in Discord's channel link.
 - In Chat, Options opens the message keyboard; the daemon sends the message and
   polls the open channel for updates. New messages trigger a PS5 notification.

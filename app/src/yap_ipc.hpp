@@ -72,6 +72,8 @@ class Client
     void set_deafen(bool deafened);
     void set_volume(unsigned long long user, int volume);
     void link_discord();
+    void link_discord_token(const std::string &token);
+    void cancel_discord_link();
     void request_guilds();
     void request_channels(const std::string &guild);
     void request_messages(const std::string &channel);

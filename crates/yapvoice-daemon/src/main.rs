@@ -1,5 +1,7 @@
 mod config;
 #[cfg(feature = "discord-text")]
+mod discord_cookies;
+#[cfg(feature = "discord-text")]
 mod discord_captcha;
 #[cfg(feature = "discord-text")]
 mod discord_text;
@@ -28,6 +30,8 @@ fn main() {
     notify("Yapfast voice", "daemon starting");
     let config = std::sync::Arc::new(Config::load());
     init_log(&config.log_path());
+    #[cfg(feature = "discord-text")]
+    discord_text::init_cookies(&config.dir);
     log_msg(&format!(
         "yapvoice-daemon {} starting, data {}",
         env!("CARGO_PKG_VERSION"),
