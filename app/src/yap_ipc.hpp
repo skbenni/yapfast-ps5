@@ -42,6 +42,7 @@ struct Snapshot
     bool discord_linked = false;
     unsigned qr_width = 0;
     std::string qr_bits;
+    std::string auth_url;
     std::string auth_status;
     std::string state = "idle";
     std::string channel_name;
@@ -73,6 +74,7 @@ class Client
     void set_volume(unsigned long long user, int volume);
     void link_discord();
     void link_discord_token(const std::string &token);
+    void link_discord_token_page();
     void cancel_discord_link();
     void request_guilds();
     void request_channels(const std::string &guild);

@@ -447,7 +447,7 @@ void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
         const bool token_selected = g_login_choice == 1;
         canvas.rectangle(520, 462, 880, 92, token_selected ? kBlue : kPanel);
         canvas.text(570, 492, "TOKEN", 4, token_selected ? kText : kDim);
-        canvas.text(1040, 498, "PASTE A DISCORD TOKEN", 2, token_selected ? kText : kDim);
+        canvas.text(1040, 498, "OPEN TOKEN PAGE IN BROWSER", 2, token_selected ? kText : kDim);
         canvas.text(600, 650, "QR IS RECOMMENDED; TOKEN MAY END YOUR OTHER SESSION", 2, kAmber);
         canvas.text(710, 710, "UP DOWN SELECT   CROSS CONTINUE   CIRCLE BACK", 2, kDim);
         if (!state.auth_status.empty())
@@ -458,26 +458,30 @@ void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
         return;
     }
 
+    const bool token_page = state.auth_status == "OPEN TOKEN PAGE IN BROWSER";
     const bool captcha = state.auth_status == "SOLVE CAPTCHA ON PHONE" ||
                          state.auth_status == "CHECKING CAPTCHA";
-    canvas.text(470, 170, captcha ? "DISCORD CAPTCHA" : "LINK DISCORD BY QR", 5, kText);
+    canvas.text(470, 170, token_page ? "TOKEN LOGIN" : captcha ? "DISCORD CAPTCHA" : "LINK DISCORD BY QR",
+                5, kText);
     if (state.qr_width == 0 || state.qr_bits.size() < state.qr_width * state.qr_width)
     {
         canvas.text(500, 300, state.auth_status.empty() ? "PREPARING LOGIN" : uppercase(state.auth_status),
                     3, kAmber);
-        const bool waiting = state.auth_status == "CHECKING TOKEN" ||
+        const bool waiting = token_page || state.auth_status == "CHECKING TOKEN" ||
                              state.auth_status == "CHECKING CAPTCHA" ||
                              state.auth_status == "CONNECTING";
-        canvas.text(500, 360, waiting ? "WAITING FOR DISCORD" : "USE YOUR DISCORD MOBILE APP TO SCAN THE QR",
-                    2, kDim);
+        const char *hint = token_page ? "WAITING FOR TOKEN PAGE" :
+                           waiting ? "WAITING FOR DISCORD" :
+                                     "USE YOUR DISCORD MOBILE APP TO SCAN THE QR";
+        canvas.text(500, 360, hint, 2, kDim);
         return;
     }
 
-    const unsigned module = state.qr_width < 48 ? 12 : 9;
+    const unsigned module = std::max(4u, std::min(12u, 430u / (state.qr_width + 8)));
     const unsigned quiet = 4 * module;
     const unsigned side = state.qr_width * module + quiet * 2;
     const unsigned origin_x = 960 - side / 2;
-    const unsigned origin_y = 260;
+    const unsigned origin_y = 230;
     canvas.rectangle(origin_x, origin_y, side, side, kText);
     for (unsigned row = 0; row < state.qr_width; ++row)
     {
@@ -490,10 +494,24 @@ void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
             }
         }
     }
-    canvas.text(650, origin_y + side + 32,
+    const unsigned info_y = origin_y + side + 24;
+    canvas.text(650, info_y,
                 state.auth_status.empty() ? "SCAN WITH DISCORD MOBILE" : uppercase(state.auth_status),
                 3, kAccent);
-    canvas.text(740, origin_y + side + 80, "CIRCLE CANCELS", 2, kDim);
+    unsigned cancel_y = info_y + 78;
+    if (!state.auth_url.empty())
+    {
+        const std::size_t split = 80;
+        const std::string first = state.auth_url.substr(0, split);
+        const std::string second = state.auth_url.size() > split ? state.auth_url.substr(split) : "";
+        canvas.text(500, info_y + 34, first.c_str(), 1, kDim);
+        if (!second.empty())
+        {
+            canvas.text(500, info_y + 54, second.c_str(), 1, kDim);
+            cancel_y += 20;
+        }
+    }
+    canvas.text(740, cancel_y, "CIRCLE CANCELS", 2, kDim);
 }
 
 void draw_notice(Canvas &canvas, const yap::Snapshot &state)
@@ -773,12 +791,8 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
             }
             else if (edges.cross)
             {
-                clear_discord_token();
-                g_token_lowercase = true;
-                g_keyboard_mode = KeyboardMode::Token;
-                g_screen = Screen::Keyboard;
-                g_row = 0;
-                g_col = 0;
+                g_login_view = LoginView::Qr;
+                client.link_discord_token_page();
             }
             if (edges.circle && state.auth_status == "CHECKING TOKEN")
             {

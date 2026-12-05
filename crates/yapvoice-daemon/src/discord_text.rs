@@ -36,7 +36,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    discord_captcha::{Captcha, Page},
+    discord_captcha::{Captcha, Page, TokenPage},
     log_msg, notify,
     state::Shared,
 };
@@ -301,6 +301,14 @@ fn publish(shared: &Shared, verb: &str, args: &[String]) {
 }
 
 fn publish_qr(shared: &Shared, url: &str) -> Result<(), String> {
+    publish_qr_inner(shared, url, true)
+}
+
+fn publish_token_qr(shared: &Shared, url: &str) -> Result<(), String> {
+    publish_qr_inner(shared, url, false)
+}
+
+fn publish_qr_inner(shared: &Shared, url: &str, log_url: bool) -> Result<(), String> {
     let qr = QrCode::new(url.as_bytes()).map_err(|_| "Could not create QR code".to_owned())?;
     let width = qr.width();
     let bits: String = qr
@@ -309,8 +317,18 @@ fn publish_qr(shared: &Shared, url: &str) -> Result<(), String> {
         .map(|color| if *color == QrColor::Dark { '1' } else { '0' })
         .collect();
     publish(shared, "auth_qr", &[width.to_string(), bits]);
-    log_msg(&format!("auth QR published ({width}): {url}"));
+    publish(shared, "auth_url", &[url.to_owned()]);
+    if log_url {
+        log_msg(&format!("auth QR published ({width}): {url}"));
+    } else {
+        log_msg(&format!("auth token page QR published ({width})"));
+    }
     Ok(())
+}
+
+fn clear_qr(shared: &Shared) {
+    publish(shared, "auth_qr", &["0".into(), String::new()]);
+    publish(shared, "auth_url", &[String::new()]);
 }
 
 fn encrypted_bytes(key: &RsaPrivateKey, value: &Value) -> Result<Vec<u8>, String> {
@@ -492,7 +510,7 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                         TicketTrade::Token(encrypted) => encrypted,
                         TicketTrade::RestartQr => {
                             let _ = socket.close(None).await;
-                            publish(&shared, "auth_qr", &["0".into(), String::new()]);
+                            clear_qr(&shared);
                             return Ok(QrAttempt::RestartQr);
                         }
                     };
@@ -505,7 +523,7 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                 let _ = socket.close(None).await;
                 save_token(dir, &token)?;
                 start_notification_poller(shared.clone());
-                publish(&shared, "auth_qr", &["0".into(), String::new()]);
+                clear_qr(&shared);
                 publish(&shared, "auth_status", &["LINKED".into()]);
                 notify("Yapfast", "Discord account linked");
                 return Ok(QrAttempt::Linked);
@@ -516,7 +534,7 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                 let _ = socket.close(None).await;
                 save_token(dir, &token)?;
                 start_notification_poller(shared.clone());
-                publish(&shared, "auth_qr", &["0".into(), String::new()]);
+                clear_qr(&shared);
                 publish(&shared, "auth_status", &["LINKED".into()]);
                 notify("Yapfast", "Discord account linked");
                 return Ok(QrAttempt::Linked);
@@ -533,11 +551,48 @@ pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Res
     }
     AUTH_CANCELLED.store(false, Ordering::SeqCst);
     let _guard = AuthGuard;
+    let token = clean_token(&input)?;
+    complete_token_login(shared, dir, token).await
+}
+
+pub async fn link_token_page(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("Discord login is already running".into());
+    }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
+    let _guard = AuthGuard;
+    let page = TokenPage::serve().await?;
+    publish_token_qr(&shared, &page.url)?;
+    publish(
+        &shared,
+        "auth_status",
+        &["OPEN TOKEN PAGE IN BROWSER".into()],
+    );
+    notify("Yapfast", "Open the QR or link to paste your Discord token");
+    let input = tokio::select! {
+        input = page.token() => input?,
+        _ = auth_cancel_notify().notified(), if AUTH_CANCELLED.load(Ordering::SeqCst) => {
+            return Err("Discord login was cancelled".into());
+        }
+    };
+    clear_qr(&shared);
+    let token = clean_token(&input)?;
+    complete_token_login(shared, dir, token).await
+}
+
+fn clean_token(input: &str) -> Result<String, String> {
     let token = input.trim().trim_matches(['"', '\'']).trim();
     if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace) {
         return Err("That doesn't look like a Discord token".into());
     }
-    let token = token.to_owned();
+    Ok(token.to_owned())
+}
+
+async fn complete_token_login(
+    shared: Arc<Shared>,
+    dir: PathBuf,
+    token: String,
+) -> Result<(), String> {
     log_msg("auth: validating pasted Discord token");
     publish(&shared, "auth_status", &["CHECKING TOKEN".into()]);
     let client = new_http_client()?;
@@ -545,7 +600,7 @@ pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Res
     validate_token(&client, &shared, &token).await?;
     save_token(&dir, &token)?;
     start_notification_poller(shared.clone());
-    publish(&shared, "auth_qr", &["0".into(), String::new()]);
+    clear_qr(&shared);
     publish(&shared, "auth_status", &["LINKED".into()]);
     notify("Yapfast", "Discord account linked");
     Ok(())
@@ -594,7 +649,7 @@ async fn validate_token(client: &Client, shared: &Shared, token: &str) -> Result
                 }
             };
             solved = Some((captcha, solution));
-            publish(shared, "auth_qr", &["0".into(), String::new()]);
+            clear_qr(shared);
             publish(shared, "auth_status", &["CHECKING TOKEN".into()]);
             continue;
         }
@@ -696,7 +751,7 @@ async fn trade_ticket(
                     "auth: captcha solution received ({} chars)",
                     sol_len
                 ));
-                publish(shared, "auth_qr", &["0".into(), String::new()]);
+                clear_qr(shared);
                 publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
             }
             Err(LoginError::Failed(msg)) => return Err(msg),

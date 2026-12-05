@@ -312,6 +312,14 @@ void Client::handle_line(const std::string &line)
     {
         snapshot_.qr_width = static_cast<unsigned>(std::strtoul(tokens[3].c_str(), nullptr, 10));
         snapshot_.qr_bits = tokens.size() > 4 ? unescape(tokens[4]) : std::string{};
+        if (snapshot_.qr_width == 0)
+        {
+            snapshot_.auth_url.clear();
+        }
+    }
+    else if (verb == "auth_url" && tokens.size() >= 4)
+    {
+        snapshot_.auth_url = unescape(tokens[3]);
     }
     else if (verb == "auth_status" && tokens.size() >= 4)
     {
@@ -463,6 +471,7 @@ void Client::link_discord()
     snapshot_.auth_status.clear();
     snapshot_.qr_width = 0;
     snapshot_.qr_bits.clear();
+    snapshot_.auth_url.clear();
     pending_.push_back("C " + std::to_string(seq_++) + " auth_start");
 }
 
@@ -472,6 +481,7 @@ void Client::link_discord_token(const std::string &token)
     snapshot_.auth_status = "CHECKING TOKEN";
     snapshot_.qr_width = 0;
     snapshot_.qr_bits.clear();
+    snapshot_.auth_url.clear();
     std::string escaped = escape(token);
     std::string command = "C " + std::to_string(seq_++) + " auth_token ";
     command += escaped;
@@ -479,11 +489,22 @@ void Client::link_discord_token(const std::string &token)
     pending_.push_back(std::move(command));
 }
 
+void Client::link_discord_token_page()
+{
+    snapshot_.last_error.clear();
+    snapshot_.auth_status = "OPEN TOKEN PAGE IN BROWSER";
+    snapshot_.qr_width = 0;
+    snapshot_.qr_bits.clear();
+    snapshot_.auth_url.clear();
+    pending_.push_back("C " + std::to_string(seq_++) + " auth_token_page");
+}
+
 void Client::cancel_discord_link()
 {
     snapshot_.auth_status.clear();
     snapshot_.qr_width = 0;
     snapshot_.qr_bits.clear();
+    snapshot_.auth_url.clear();
     pending_.push_back("C " + std::to_string(seq_++) + " auth_cancel");
 }
 
