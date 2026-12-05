@@ -402,7 +402,7 @@ async fn solve_login(
     socket: &mut Socket,
     heartbeat: &mut tokio::time::Interval,
 ) -> Result<String, String> {
-    const TRIES: usize = 3;
+    const TRIES: usize = 10;
     let mut ticket = ticket.to_owned();
     let mut solved: Option<(Captcha, String)> = None;
     for tries in 0..=TRIES {
