@@ -226,8 +226,9 @@ fn page(captcha: &Captcha) -> String {
   const rqdata = {rqdata};
   const note = document.getElementById("note");
   function ready() {{
-    const id = hcaptcha.render("captcha", {{ sitekey, theme: "dark", callback: solved }});
-    if (rqdata) hcaptcha.setData(id, {{ rqdata }});
+    const options = {{ sitekey, theme: "dark", callback: solved }};
+    if (rqdata) options.rqdata = rqdata;
+    const id = hcaptcha.render("captcha", options);
   }}
   async function solved(solution) {{
     note.textContent = "Sending it to Yapfast...";
