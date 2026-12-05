@@ -160,6 +160,13 @@ fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 20 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+#[cfg(feature = "discord-text")]
+fn auth_cancelled(shared: &Shared) {
+    shared.publish("auth_qr", &["0".into(), String::new()]);
+    shared.publish("auth_url", &[String::new()]);
+    shared.publish("auth_status", &["CANCELLED".into()]);
+}
+
 fn run(
     shared: Arc<Shared>,
     config: &Config,
@@ -176,6 +183,10 @@ fn run(
             tokio::spawn(async move {
                 match crate::discord_text::link(shared.clone(), dir).await {
                     Ok(()) => crate::log_msg("auth: link completed"),
+                    Err(error) if error == "Discord login was cancelled" => {
+                        crate::log_msg("auth: QR login cancelled");
+                        auth_cancelled(&shared);
+                    }
                     Err(error) => {
                         crate::log_msg(&format!("auth: link failed: {error}"));
                         crate::notify("Yapfast Discord", &error);
@@ -195,6 +206,10 @@ fn run(
             tokio::spawn(async move {
                 match crate::discord_text::link_token(shared.clone(), dir, token).await {
                     Ok(()) => crate::log_msg("auth: token login completed"),
+                    Err(error) if error == "Discord login was cancelled" => {
+                        crate::log_msg("auth: token login cancelled");
+                        auth_cancelled(&shared);
+                    }
                     Err(error) => {
                         crate::log_msg(&format!("auth: token login failed: {error}"));
                         crate::notify("Yapfast Discord", &error);
@@ -213,6 +228,10 @@ fn run(
             tokio::spawn(async move {
                 match crate::discord_text::link_token_page(shared.clone(), dir).await {
                     Ok(()) => crate::log_msg("auth: token page login completed"),
+                    Err(error) if error == "Discord login was cancelled" => {
+                        crate::log_msg("auth: token page login cancelled");
+                        auth_cancelled(&shared);
+                    }
                     Err(error) => {
                         crate::log_msg(&format!("auth: token page login failed: {error}"));
                         crate::notify("Yapfast Discord", &error);
@@ -226,7 +245,9 @@ fn run(
         "auth_token_page" => vec![Line::error(seq, "unsupported", "Discord backend is not enabled")],
         #[cfg(feature = "discord-text")]
         "auth_cancel" => {
-            crate::discord_text::cancel_login();
+            if !crate::discord_text::cancel_login() {
+                auth_cancelled(&shared);
+            }
             vec![Line::reply(seq, true)]
         }
         #[cfg(not(feature = "discord-text"))]

@@ -501,7 +501,7 @@ void Client::link_discord_token_page()
 
 void Client::cancel_discord_link()
 {
-    snapshot_.auth_status.clear();
+    snapshot_.auth_status = "CANCELLING";
     snapshot_.qr_width = 0;
     snapshot_.qr_bits.clear();
     snapshot_.auth_url.clear();
