@@ -285,7 +285,8 @@ fn save_token(dir: &Path, token: &str) -> Result<(), String> {
 
 pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("Discord QR login is already running".into());
+        log_msg("auth: link already in progress, ignoring duplicate");
+        return Ok(());
     }
     let _guard = AuthGuard;
     log_msg("auth: starting Discord QR link");
