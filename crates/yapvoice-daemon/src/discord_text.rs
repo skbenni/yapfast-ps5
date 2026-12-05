@@ -553,8 +553,13 @@ async fn remote_auth_login(
         .header("X-Discord-Locale", "en-US")
         .header("X-Discord-Timezone", "Europe/Berlin")
         .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .header(header::ORIGIN, "https://discord.com")
-        .json(&json!({"ticket": ticket}));
+        .header(header::ORIGIN, "https://discord.com");
+    let body = if let Some((_, solution)) = solved {
+        json!({"ticket": ticket, "captcha_key": [solution]})
+    } else {
+        json!({"ticket": ticket})
+    };
+    let mut request = request.json(&body);
     if let Some((captcha, solution)) = solved {
         for (name, value) in captcha.headers(solution) {
             request = request.header(name, value);
@@ -578,7 +583,12 @@ async fn remote_auth_login(
     ));
     if !status.is_success() {
         if let Some(captcha) = Captcha::from_body(&value) {
-            log_msg("auth: Discord asked for hCaptcha");
+            log_msg(&format!(
+                "auth: Discord asked for hCaptcha (rqdata={}, rqtoken={}, session={})",
+                captcha.rqdata.is_some(),
+                captcha.rqtoken.is_some(),
+                captcha.session_id.is_some()
+            ));
             return Err(LoginError::Captcha(captcha));
         }
         let message = value["message"]
