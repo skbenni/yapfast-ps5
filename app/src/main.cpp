@@ -82,6 +82,7 @@ std::string g_chat_draft;
 std::string g_discord_token;
 bool g_token_lowercase = true;
 int g_login_choice = 0;
+bool g_local_preview = false;
 unsigned long long g_last_history_request = 0;
 int g_selected = 0;
 int g_field = 0;
@@ -108,6 +109,7 @@ void show_login_options()
     g_page = Page::Link;
     g_login_view = LoginView::Choose;
     g_login_choice = 0;
+    g_local_preview = false;
 }
 
 std::string uppercase(std::string value)
@@ -171,7 +173,7 @@ void draw_header(Canvas &canvas, const yap::Snapshot &state)
     canvas.text(430, 28, "YAPFAST", 6, kText);
     const char *page = g_page == Page::Chat ? "DISCORD CHAT"
                        : g_page == Page::Voice ? "VOICE CHANNEL"
-                                               : "LINK DISCORD";
+                                               : "SIGN IN TO YAPFAST";
     canvas.text(432, 82, page, 3, kDim);
 
     const bool linked = state.discord_linked || state.linked;
@@ -328,6 +330,11 @@ void draw_buttons(Canvas &canvas, const yap::Snapshot &state)
 void draw_footer(Canvas &canvas)
 {
     canvas.rectangle(90, 930, 1830, 4, kPanelBright);
+    if (g_page == Page::Link)
+    {
+        canvas.text(1650, 1010, "YAPFAST PS5", 2, kDim);
+        return;
+    }
     canvas.text(430, 965, "LEFT RIGHT PANES   UP DOWN SELECT   CROSS OPEN   OPTIONS IDS", 2, kDim);
     canvas.text(430, 1002, "SQUARE MUTE   CIRCLE LEAVE   TRIANGLE JOIN   L1 R1 PAGE", 2, kDim);
     canvas.text(1650, 1010, "YAPFAST PS5", 2, kDim);
@@ -344,14 +351,18 @@ void draw_channel_sidebar(Canvas &canvas, const yap::Snapshot &state)
     {
         server = &state.guilds.front();
     }
-    const std::string server_name = server == nullptr ? "NO DISCORD SERVER" : uppercase(server->name);
+    const std::string server_name = g_local_preview ? "LOCAL PREVIEW"
+                                      : server == nullptr ? "NO DISCORD SERVER"
+                                                          : uppercase(server->name);
     canvas.text(120, 116, server_name.c_str(), 2, kText);
 
     const bool link_selected = g_focus == 1 && !state.discord_linked;
     canvas.rectangle(106, 148, 294, 52, link_selected ? kPanelBright : kSidebar);
     canvas.rectangle(124, 170, 20, 4, link_selected ? kText : kAccent);
     canvas.rectangle(132, 162, 4, 20, link_selected ? kText : kAccent);
-    canvas.text(160, 163, state.discord_linked ? "DISCORD LINKED" : "DISCORD LOGIN", 2,
+    canvas.text(160, 163, state.discord_linked ? "DISCORD LINKED"
+                          : g_local_preview ? "LOCAL PREVIEW"
+                                            : "DISCORD LOGIN", 2,
                 link_selected ? kText : kDim);
 
     canvas.rectangle(112, 218, 282, 3, kPanelBright);
@@ -388,9 +399,25 @@ void draw_chat_view(Canvas &canvas, const yap::Snapshot &state)
     canvas.rectangle(420, 128, 1080, 792, kChat);
     canvas.rectangle(420, 128, 1080, 72, kPanel);
     const yap::Channel *channel = selected_channel(state);
-    const std::string title = channel == nullptr ? "SELECT A TEXT CHANNEL" : uppercase(channel->name);
+    const std::string title = g_local_preview ? "# GENERAL - LOCAL PREVIEW"
+                             : channel == nullptr ? "SELECT A TEXT CHANNEL"
+                                                  : uppercase(channel->name);
     canvas.text(458, 150, title.c_str(), 3, kText);
-    if (!state.discord_linked)
+    if (!state.discord_linked && g_local_preview)
+    {
+        canvas.rectangle(470, 300, 980, 430, kPanel);
+        canvas.text(520, 334, "SAMPLE CONVERSATION", 3, kAccent);
+        canvas.circle(532, 414, 10, kBlue);
+        canvas.text(558, 402, "MARA", 2, kAccent);
+        canvas.text(558, 428, "Hey, are we still playing tonight?", 2, kText);
+        canvas.circle(532, 504, 10, kAccent);
+        canvas.text(558, 492, "ALEX", 2, kAccent);
+        canvas.text(558, 518, "Yes, meet in the voice channel at eight.", 2, kText);
+        canvas.circle(532, 594, 10, kBlue);
+        canvas.text(558, 582, "MARA", 2, kAccent);
+        canvas.text(558, 608, "Perfect. See you there!", 2, kText);
+    }
+    else if (!state.discord_linked)
     {
         canvas.rectangle(470, 300, 980, 350, kPanel);
         canvas.circle(960, 390, 30, kBlue);
@@ -435,29 +462,49 @@ void draw_chat_view(Canvas &canvas, const yap::Snapshot &state)
 
 void draw_link_view(Canvas &canvas, const yap::Snapshot &state)
 {
-    canvas.rectangle(420, 128, 1080, 792, kChat);
     if (g_login_view == LoginView::Choose)
     {
-        canvas.text(470, 170, "DISCORD LOGIN", 5, kText);
-        canvas.text(470, 248, "CHOOSE A SIGN-IN METHOD", 3, kDim);
+        canvas.rectangle(460, 190, 1000, 620, kPanel);
+        canvas.text(500, 226, "SIGN IN TO YAPFAST", 4, kText);
+        canvas.text(500, 280, "LINK YOUR DISCORD ACCOUNT WITH YOUR PHONE", 2, kDim);
+
+        canvas.rectangle(500, 326, 500, 132, color(56, 29, 34));
+        canvas.circle(526, 358, 10, kRed);
+        canvas.text(522, 349, "!", 2, kText);
+        canvas.text(550, 344, "DISCORD DOESN'T ALLOW APPS LIKE YAPFAST", 2, kText);
+        canvas.text(520, 380, "ON PERSONAL ACCOUNTS. LINKING CAN PUT", 2, kText);
+        canvas.text(520, 410, "YOUR ACCOUNT AT RISK OF SUSPENSION.", 2, kText);
+
         const bool qr_selected = g_login_choice == 0;
-        canvas.rectangle(520, 340, 880, 92, qr_selected ? kBlue : kPanel);
-        canvas.text(570, 370, "QR CODE", 4, qr_selected ? kText : kDim);
-        canvas.text(1040, 376, "SCAN WITH DISCORD MOBILE", 2, qr_selected ? kText : kDim);
+        canvas.rectangle(500, 482, 238, 66, qr_selected ? kBlue : kPanelBright);
+        canvas.text(522, 504, "SHOW THE CODE", 3, qr_selected ? kText : kDim);
         const bool token_selected = g_login_choice == 1;
-        canvas.rectangle(520, 462, 880, 92, token_selected ? kBlue : kPanel);
-        canvas.text(570, 492, "TOKEN", 4, token_selected ? kText : kDim);
-        canvas.text(1040, 498, "OPEN TOKEN PAGE IN BROWSER", 2, token_selected ? kText : kDim);
-        canvas.text(600, 650, "QR IS RECOMMENDED; TOKEN MAY END YOUR OTHER SESSION", 2, kAmber);
-        canvas.text(710, 710, "UP DOWN SELECT   CROSS CONTINUE   CIRCLE BACK", 2, kDim);
+        canvas.rectangle(750, 482, 250, 66, token_selected ? kBlue : kPanelBright);
+        canvas.text(778, 504, "USE A TOKEN", 3, token_selected ? kText : kDim);
+        canvas.text(500, 572, "A TOKEN MAY SIGN THE OTHER APP OR BROWSER OUT.", 2, kDim);
+        canvas.text(500, 604, "THE QR CODE IS THE SAFER WAY TO LINK.", 2, kDim);
+
+        canvas.rectangle(1030, 230, 3, 520, kPanelBright);
+        const bool preview_selected = g_login_choice == 2;
+        canvas.circle(1230, 316, 40, kPanelBright);
+        canvas.circle(1230, 316, 22, kBlue);
+        canvas.text(1221, 306, "Y", 4, kText);
+        canvas.text(1150, 382, "JUST LOOKING?", 3, kText);
+        canvas.text(1100, 428, "Browse sample conversations.", 2, kDim);
+        canvas.text(1110, 456, "Nothing is sent to Discord.", 2, kDim);
+        canvas.rectangle(1080, 510, 300, 62, preview_selected ? kBlue : kPanelBright);
+        canvas.text(1100, 531, "EXPLORE LOCAL PREVIEW", 2,
+                    preview_selected ? kText : kDim);
+        canvas.text(500, 686, "UP/DOWN SELECT   CROSS CONTINUE   CIRCLE BACK", 2, kDim);
         if (!state.auth_status.empty())
         {
             const std::string status = uppercase(state.auth_status);
-            canvas.text(760, 780, status.c_str(), 3, kAccent);
+            canvas.text(500, 738, status.c_str(), 2, kAccent);
         }
         return;
     }
 
+    canvas.rectangle(420, 128, 1080, 792, kChat);
     const bool token_page = state.auth_status == "OPEN TOKEN PAGE IN BROWSER";
     const bool captcha = state.auth_status == "SOLVE CAPTCHA ON PHONE" ||
                          state.auth_status == "CHECKING CAPTCHA";
@@ -782,17 +829,23 @@ void handle_main(const yap::PadState &edges, yap::Client &client, const yap::Sna
         {
             if (edges.up || edges.down)
             {
-                g_login_choice = 1 - g_login_choice;
+                g_login_choice = (g_login_choice + (edges.down ? 1 : 2)) % 3;
             }
             if (edges.cross && g_login_choice == 0)
             {
                 g_login_view = LoginView::Qr;
                 client.link_discord();
             }
-            else if (edges.cross)
+            else if (edges.cross && g_login_choice == 1)
             {
                 g_login_view = LoginView::Qr;
                 client.link_discord_token_page();
+            }
+            else if (edges.cross)
+            {
+                g_local_preview = true;
+                g_page = Page::Chat;
+                g_focus = 2;
             }
             if (edges.circle && state.auth_status == "CHECKING TOKEN")
             {
@@ -1158,6 +1211,15 @@ void draw_scene(Canvas &canvas) noexcept
     handle_main(edges, *g_client, state);
 
     canvas.clear(kBackground);
+    if (g_page == Page::Link && g_login_view == LoginView::Choose)
+    {
+        canvas.text(90, 34, "YAPFAST", 6, kText);
+        canvas.text(94, 94, "DISCORD SIGN-IN", 2, kDim);
+        draw_link_view(canvas, state);
+        draw_footer(canvas);
+        draw_notice(canvas, state);
+        return;
+    }
     draw_server_rail(canvas, state);
     draw_channel_sidebar(canvas, state);
     draw_header(canvas, state);
