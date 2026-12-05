@@ -97,6 +97,11 @@ async fn handle(
     for line in shared.snapshot() {
         let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
     }
+    #[cfg(feature = "discord-text")]
+    if crate::discord_text::has_saved_token(&config.dir) {
+        let line = Line::event("auth_status", &["LINKED".into()]);
+        let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
+    }
     let _ = writer.flush().await;
 
     clients.fetch_add(1, Ordering::SeqCst);

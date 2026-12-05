@@ -70,7 +70,7 @@ enum class KeyboardMode
 yap::Client *g_client = nullptr;
 yap::Pad g_pad;
 Screen g_screen = Screen::Main;
-Page g_page = Page::Chat;
+Page g_page = Page::Link;
 LoginView g_login_view = LoginView::Choose;
 KeyboardMode g_keyboard_mode = KeyboardMode::VoiceIds;
 int g_focus = 1;

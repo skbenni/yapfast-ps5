@@ -270,6 +270,15 @@ fn discord_token(dir: &Path) -> Result<String, String> {
     Ok(token)
 }
 
+pub(crate) fn has_saved_token(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("discord-token"))
+        .map(|token| {
+            let token = token.trim();
+            !token.is_empty() && !token.chars().any(char::is_whitespace)
+        })
+        .unwrap_or(false)
+}
+
 fn super_properties() -> String {
     STANDARD.encode(
         json!({
