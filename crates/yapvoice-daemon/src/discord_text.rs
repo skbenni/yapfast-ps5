@@ -36,7 +36,9 @@ use tokio_tungstenite::{
 };
 
 use crate::{
+    auth_trace as trace,
     discord_captcha::{Captcha, Page, TokenPage},
+    discord_store::{self, store},
     log_msg, notify,
     state::Shared,
 };
@@ -45,16 +47,12 @@ const API: &str = "https://discord.com/api/v9";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
 const CLIENT_BUILD_NUMBER: u64 = 637268;
 const LAUNCH_SIGNATURE_MASK: u128 = 0x0080_1010_0810_0800_2081_0040_0100_0800;
-const PAGE_SIZE: usize = 25;
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 static HTTP: OnceLock<Result<Client, String>> = OnceLock::new();
-static LAST_MESSAGE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static ACTIVE_CHANNEL: OnceLock<Mutex<Option<(PathBuf, String)>>> = OnceLock::new();
-static NOTIFIER_STARTED: AtomicBool = AtomicBool::new(false);
 static AUTH_BUSY: AtomicBool = AtomicBool::new(false);
 static AUTH_CANCELLED: AtomicBool = AtomicBool::new(false);
 static AUTH_CANCEL_NOTIFY: OnceLock<Notify> = OnceLock::new();
@@ -107,6 +105,7 @@ async fn wait_for_auth_cancel() {
 }
 
 pub(crate) fn cancel_login() -> bool {
+    trace::log("cancel requested by the app");
     if !AUTH_BUSY.load(Ordering::SeqCst) {
         return false;
     }
@@ -130,7 +129,7 @@ fn firefox_version() -> u64 {
     FIRST + now.saturating_sub(RELEASED) / 86_400 / 14 - 1
 }
 
-fn user_agent() -> &'static str {
+pub(crate) fn user_agent() -> &'static str {
     static AGENT: OnceLock<String> = OnceLock::new();
     AGENT.get_or_init(|| {
         let version = firefox_version();
@@ -199,7 +198,22 @@ async fn learn_build_number(client: &Client) {
     if LEARNED_BUILD.load(Ordering::Relaxed) || test_server().is_some() {
         return;
     }
-    if let Ok(resp) = client.get("https://discord.com/app").send().await {
+    let response = tokio::time::timeout(Duration::from_secs(20), client.get("https://discord.com/app").send()).await;
+    let resp = match response {
+        Ok(Ok(resp)) => {
+            trace::log(&format!("<- discord.com/app {}", trace::response_head(&resp)));
+            Some(resp)
+        }
+        Ok(Err(error)) => {
+            trace::log(&format!("discord.com/app FAILED: {} | {error:?}", trace::chain(&error)));
+            None
+        }
+        Err(_) => {
+            trace::log("discord.com/app TIMED OUT after 20 s");
+            None
+        }
+    };
+    if let Some(resp) = resp {
         if let Ok(text) = resp.text().await {
             const KEY: &[u8] = br#""BUILD_NUMBER":""#;
             if let Some(at) = text.as_bytes().windows(KEY.len()).position(|w| w == KEY) {
@@ -231,6 +245,25 @@ fn current_build_number() -> u64 {
     }
 }
 
+/// Writes what every login depends on, and checks DNS for its hosts.
+async fn trace_environment(client: &Client) {
+    trace::log(&format!("user agent: {}", user_agent()));
+    trace::log(&format!(
+        "time zone {} | locale en-US | launch id {} | cookies dir ok",
+        get_timezone(),
+        launch_id()
+    ));
+    trace::probe_dns(&["remote-auth-gateway.discord.gg", "discord.com", "js.hcaptcha.com"]).await;
+    let started = std::time::Instant::now();
+    learn_build_number(client).await;
+    trace::log(&format!(
+        "client build number {} ({}) after {} ms",
+        current_build_number(),
+        if LEARNED_BUILD.load(Ordering::Relaxed) { "read from discord.com/app" } else { "built-in fallback" },
+        started.elapsed().as_millis()
+    ));
+}
+
 struct AuthGuard;
 
 impl Drop for AuthGuard {
@@ -241,7 +274,7 @@ impl Drop for AuthGuard {
 }
 
 #[allow(deprecated)]
-fn tls_config() -> Result<Arc<ClientConfig>, String> {
+pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
     if let Some(config) = TLS.get() {
         return Ok(config.clone());
     }
@@ -278,7 +311,7 @@ pub(crate) fn init_cookies(dir: &Path) {
 
 fn discord_token(dir: &Path) -> Result<String, String> {
     let token = fs::read_to_string(dir.join("discord-token")).map_err(|_| {
-        "Discord is not linked yet. Select ADD SERVER and scan the QR code.".to_owned()
+        "Discord is not linked yet. Log in from the Yapfast app first.".to_owned()
     })?;
     let token = token.trim().to_owned();
     if token.is_empty() || token.chars().any(char::is_whitespace) {
@@ -297,7 +330,12 @@ pub(crate) fn has_saved_token(dir: &Path) -> bool {
 }
 
 fn super_properties() -> String {
-    STANDARD.encode(
+    STANDARD.encode(properties().to_string())
+}
+
+/// The client properties Discord expects in X-Super-Properties and in the
+/// gateway's identify.
+pub(crate) fn properties() -> Value {
         json!({
             "os": "Linux",
             "browser": "Firefox",
@@ -318,8 +356,6 @@ fn super_properties() -> String {
             "launch_signature": launch_signature(),
             "client_heartbeat_session_id": heartbeat_session_id()
         })
-        .to_string(),
-    )
 }
 
 fn publish(shared: &Shared, verb: &str, args: &[String]) {
@@ -360,27 +396,37 @@ fn clear_qr(shared: &Shared) {
 fn encrypted_bytes(key: &RsaPrivateKey, value: &Value) -> Result<Vec<u8>, String> {
     let encoded = value
         .as_str()
-        .ok_or_else(|| "Discord login did not include encrypted data".to_owned())?;
-    let bytes = STANDARD
-        .decode(encoded)
-        .map_err(|_| "Discord login sent invalid encrypted data".to_owned())?;
-    key.decrypt(Oaep::new::<Sha256>(), &bytes)
-        .map_err(|_| "Could not decrypt Discord login data".to_owned())
+        .ok_or_else(|| {
+            trace::log(&format!("expected encrypted data, got {value}"));
+            "Discord login did not include encrypted data".to_owned()
+        })?;
+    let bytes = STANDARD.decode(encoded).map_err(|error| {
+        trace::log(&format!("encrypted data is not base64: {error}"));
+        "Discord login sent invalid encrypted data".to_owned()
+    })?;
+    key.decrypt(Oaep::new::<Sha256>(), &bytes).map_err(|error| {
+        trace::log(&format!("RSA decrypt FAILED ({} bytes): {error}", bytes.len()));
+        "Could not decrypt Discord login data".to_owned()
+    })
 }
 
-fn save_token(dir: &Path, token: &str) -> Result<(), String> {
+pub(crate) fn save_token(dir: &Path, token: &str) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|_| "Could not create Yapfast data directory".to_owned())?;
     let path = dir.join("discord-token");
     let temporary = dir.join("discord-token.tmp");
-    fs::write(&temporary, format!("{token}\n"))
-        .map_err(|_| "Could not save Discord login".to_owned())?;
+    fs::write(&temporary, format!("{token}\n")).map_err(|error| {
+        trace::log(&format!("writing {} FAILED: {error}", temporary.display()));
+        "Could not save Discord login".to_owned()
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
             .map_err(|_| "Could not protect Discord login file".to_owned())?;
     }
-    fs::rename(&temporary, &path).map_err(|_| "Could not install Discord login file".to_owned())
+    fs::rename(&temporary, &path).map_err(|_| "Could not install Discord login file".to_owned())?;
+    trace::log(&format!("login saved to {}", path.display()));
+    Ok(())
 }
 
 pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
@@ -390,10 +436,10 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
     }
     AUTH_CANCELLED.store(false, Ordering::SeqCst);
     let _guard = AuthGuard;
-    log_msg("auth: starting Discord QR link");
-    let client = new_http_client()?;
+    trace::begin("QR");
+    let client = new_http_client().inspect_err(|error| trace::log(&format!("HTTPS client FAILED: {error}")))?;
     tokio::select! {
-        _ = learn_build_number(&client) => {}
+        _ = trace_environment(&client) => {}
         _ = wait_for_auth_cancel() => {
             return Err("Discord login was cancelled".into());
         }
@@ -411,6 +457,7 @@ pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
                 notify("Yapfast", "Scan the new Discord QR code to finish linking");
             }
             QrAttempt::RestartQr => {
+                trace::log("giving up after the QR restarts");
                 return Err(
                     "Discord rejected the ticket after captcha. Start a new QR login.".into(),
                 );
@@ -427,19 +474,35 @@ enum QrAttempt {
 
 async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, String> {
     publish(&shared, "auth_status", &["CONNECTING".into()]);
+    trace::log("step 1/6: making a 2048-bit RSA key");
+    let started = std::time::Instant::now();
     let key = tokio::select! {
         key = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048)) => {
-            key.map_err(|_| "Could not create Discord login key".to_owned())?
-                .map_err(|_| "Could not create Discord login key".to_owned())?
+            match key {
+                Ok(Ok(key)) => key,
+                Ok(Err(error)) => {
+                    trace::log(&format!("RSA key FAILED: {}", trace::chain(&error)));
+                    return Err("Could not create Discord login key".into());
+                }
+                Err(error) => {
+                    trace::log(&format!("RSA key task FAILED: {}", trace::chain(&error)));
+                    return Err("Could not create Discord login key".into());
+                }
+            }
         }
         _ = wait_for_auth_cancel() => {
+            trace::log("cancelled while making the key");
             return Err("Discord login was cancelled".into());
         }
     };
+    trace::log(&format!("RSA key ready in {} ms", started.elapsed().as_millis()));
     let public = key
         .to_public_key()
         .to_public_key_der()
-        .map_err(|_| "Could not encode Discord login key".to_owned())?;
+        .map_err(|error| {
+            trace::log(&format!("public key encoding FAILED: {error}"));
+            "Could not encode Discord login key".to_owned()
+        })?;
     let remote_auth_url = match test_server() {
         Some(server) => format!(
             "{}/remote-auth/?v=2",
@@ -449,9 +512,13 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
         ),
         None => REMOTE_AUTH.to_owned(),
     };
+    trace::log(&format!("step 2/6: opening {remote_auth_url}"));
     let mut request = remote_auth_url
         .into_client_request()
-        .map_err(|_| "Could not prepare Discord login connection".to_owned())?;
+        .map_err(|error| {
+            trace::log(&format!("bad login URL: {}", trace::chain(&error)));
+            "Could not prepare Discord login connection".to_owned()
+        })?;
     request.headers_mut().insert(
         header::USER_AGENT,
         HeaderValue::from_str(user_agent())
@@ -466,44 +533,104 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
     } else {
         Connector::Rustls(tls_config()?)
     };
-    let (mut socket, _) = tokio::select! {
-        result = connect_async_tls_with_config(request, None, false, Some(connector)) => {
-            result.map_err(|_| "Could not connect to Discord login service".to_owned())?
+    let started = std::time::Instant::now();
+    let (mut socket, response) = tokio::select! {
+        result = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_async_tls_with_config(request, None, false, Some(connector)),
+        ) => {
+            match result {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    trace::log(&format!(
+                        "websocket connect FAILED after {} ms: {} | {error:?}",
+                        started.elapsed().as_millis(),
+                        trace::chain(&error)
+                    ));
+                    return Err(format!("Could not connect to Discord login service: {}", trace::chain(&error)));
+                }
+                Err(_) => {
+                    trace::log("websocket connect TIMED OUT after 30 s");
+                    return Err("Could not connect to Discord login service: timed out".into());
+                }
+            }
         }
         _ = wait_for_auth_cancel() => {
+            trace::log("cancelled while connecting");
             return Err("Discord login was cancelled".into());
         }
     };
+    trace::log(&format!(
+        "websocket open in {} ms (HTTP {})",
+        started.elapsed().as_millis(),
+        response.status().as_u16()
+    ));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(40));
     heartbeat.tick().await;
+    let mut beats = 0u32;
 
     loop {
         let next = tokio::select! {
             _ = wait_for_auth_cancel() => {
+                trace::log("cancelled while waiting for Discord");
                 return Err("Discord login was cancelled".into());
             }
             _ = heartbeat.tick() => {
-                socket.send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
-                    .await.map_err(|_| "Discord login connection ended".to_owned())?;
+                beats += 1;
+                trace::log(&format!("-> heartbeat #{beats}"));
+                if let Err(error) = socket.send(Message::Text(json!({"op": "heartbeat"}).to_string().into())).await {
+                    trace::log(&format!("heartbeat send FAILED: {}", trace::chain(&error)));
+                    return Err("Discord login connection ended".into());
+                }
                 continue;
             }
             message = socket.next() => message,
         };
         let text = match next {
             Some(Ok(Message::Text(text))) => text.to_string(),
-            Some(Ok(Message::Close(_))) | None => return Err("Discord QR code expired".into()),
-            Some(Ok(_)) => continue,
-            Some(Err(_)) => return Err("Discord login connection ended".into()),
+            Some(Ok(Message::Close(frame))) => {
+                let (code, reason) = frame
+                    .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                    .unwrap_or((0, String::new()));
+                trace::log(&format!("<- CLOSE code {code} reason {reason:?}"));
+                return Err(format!("Discord QR code expired (closed {code} {reason})"));
+            }
+            None => {
+                trace::log("<- connection ended without a close frame");
+                return Err("Discord QR code expired".into());
+            }
+            Some(Ok(other)) => {
+                trace::log(&format!("<- non-text frame ({} bytes)", other.len()));
+                continue;
+            }
+            Some(Err(error)) => {
+                trace::log(&format!("<- socket ERROR: {} | {error:?}", trace::chain(&error)));
+                return Err(format!("Discord login connection ended: {}", trace::chain(&error)));
+            }
         };
-        let message: Value = serde_json::from_str(&text)
-            .map_err(|_| "Discord sent an unreadable login response".to_owned())?;
-        match message["op"].as_str().unwrap_or_default() {
+        let message: Value = match serde_json::from_str(&text) {
+            Ok(message) => message,
+            Err(error) => {
+                trace::log(&format!("<- unreadable message ({error}): {}", trace::short(&text, 200)));
+                return Err("Discord sent an unreadable login response".into());
+            }
+        };
+        let op = message["op"].as_str().unwrap_or_default().to_owned();
+        if op != "heartbeat_ack" {
+            trace::log(&format!("<- {op}: {}", trace::redacted(&message)));
+        }
+        match op.as_str() {
             "hello" => {
                 if let Some(interval) = message["heartbeat_interval"].as_u64() {
                     let interval = Duration::from_millis(interval.max(1000));
                     heartbeat = tokio::time::interval(interval);
                     heartbeat.tick().await;
                 }
+                trace::log(&format!(
+                    "step 3/6: -> init (public key {} bytes); login times out after {} s",
+                    public.as_bytes().len(),
+                    message["timeout_ms"].as_u64().unwrap_or(0) / 1000
+                ));
                 let init = json!({
                     "op": "init",
                     "encoded_public_key": STANDARD.encode(public.as_bytes())
@@ -511,22 +638,30 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                 socket
                     .send(Message::Text(init.to_string().into()))
                     .await
-                    .map_err(|_| "Discord login connection ended".to_owned())?;
+                    .map_err(|error| {
+                        trace::log(&format!("init send FAILED: {}", trace::chain(&error)));
+                        "Discord login connection ended".to_owned()
+                    })?;
             }
             "nonce_proof" => {
                 let nonce = encrypted_bytes(&key, &message["encrypted_nonce"])?;
                 let proof = URL_SAFE_NO_PAD.encode(Sha256::digest(&nonce));
+                trace::log(&format!("-> nonce_proof (nonce {} bytes decrypted)", nonce.len()));
                 let response = json!({"op": "nonce_proof", "proof": proof});
                 socket
                     .send(Message::Text(response.to_string().into()))
                     .await
-                    .map_err(|_| "Discord login connection ended".to_owned())?;
+                    .map_err(|error| {
+                        trace::log(&format!("nonce_proof send FAILED: {}", trace::chain(&error)));
+                        "Discord login connection ended".to_owned()
+                    })?;
             }
             "pending_remote_init" => {
                 let fingerprint = message["fingerprint"]
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a QR code".to_owned())?;
                 let url = format!("https://discord.com/ra/{fingerprint}");
+                trace::log("step 4/6: QR code shown, waiting for the phone to scan");
                 publish_qr(&shared, &url)?;
                 publish(&shared, "auth_status", &["SCAN WITH DISCORD MOBILE".into()]);
                 notify("Yapfast", "Scan the QR code to link Discord");
@@ -535,14 +670,20 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                 let payload = encrypted_bytes(&key, &message["encrypted_user_payload"])?;
                 let identity = String::from_utf8_lossy(&payload);
                 let name = identity.split(':').nth(3).unwrap_or("Discord user");
-                log_msg(&format!("auth: scanned by {name}"));
+                trace::log(&format!(
+                    "step 5/6: scanned by {name:?} ({} fields); confirm on the phone",
+                    identity.split(':').count()
+                ));
                 publish(&shared, "auth_status", &[format!("SCANNED {name}")]);
             }
             "pending_login" => {
                 let ticket = message["ticket"]
                     .as_str()
                     .ok_or_else(|| "Discord did not provide a login ticket".to_owned())?;
-                log_msg("auth: trading login ticket");
+                trace::log(&format!(
+                    "step 6/6: confirmed on the phone; trading ticket {}",
+                    trace::secret(ticket)
+                ));
                 let client = new_http_client()?;
                 let encrypted =
                     match trade_ticket(&client, ticket, &mut socket, &mut heartbeat, &shared)
@@ -550,200 +691,53 @@ async fn qr_login_attempt(shared: Arc<Shared>, dir: &Path) -> Result<QrAttempt, 
                     {
                         TicketTrade::Token(encrypted) => encrypted,
                         TicketTrade::RestartQr => {
+                            trace::log("ticket died after the captcha: starting over with a new QR");
                             let _ = socket.close(None).await;
                             clear_qr(&shared);
                             return Ok(QrAttempt::RestartQr);
                         }
                     };
-                log_msg("auth: login token received");
+                trace::log(&format!("encrypted login received ({} chars)", encrypted.len()));
                 let token = String::from_utf8(encrypted_bytes(&key, &Value::String(encrypted))?)
-                    .map_err(|_| "Discord returned an invalid login".to_owned())?;
+                    .map_err(|_| {
+                        trace::log("decrypted login is not UTF-8");
+                        "Discord returned an invalid login".to_owned()
+                    })?;
                 if token.is_empty() || token.chars().any(char::is_whitespace) {
+                    trace::log(&format!("decrypted login looks wrong: {}", trace::secret(&token)));
                     return Err("Discord returned an invalid login".into());
                 }
+                trace::log(&format!("login decrypted: {}", trace::secret(&token)));
                 let _ = socket.close(None).await;
                 save_token(dir, &token)?;
-                start_notification_poller(shared.clone());
+                start_session(shared.clone(), dir);
                 clear_qr(&shared);
                 publish(&shared, "auth_status", &["LINKED".into()]);
                 notify("Yapfast", "Discord account linked");
+                trace::log("===== LINKED =====");
                 return Ok(QrAttempt::Linked);
             }
             "pending_finish" => {
                 let token = String::from_utf8(encrypted_bytes(&key, &message["encrypted_token"])?)
                     .map_err(|_| "Discord returned an invalid login".to_owned())?;
+                trace::log(&format!("login received directly (protocol v1): {}", trace::secret(&token)));
                 let _ = socket.close(None).await;
                 save_token(dir, &token)?;
-                start_notification_poller(shared.clone());
+                start_session(shared.clone(), dir);
                 clear_qr(&shared);
                 publish(&shared, "auth_status", &["LINKED".into()]);
                 notify("Yapfast", "Discord account linked");
+                trace::log("===== LINKED =====");
                 return Ok(QrAttempt::Linked);
             }
-            "cancel" => return Err("Discord login was cancelled".into()),
-            _ => {}
-        }
-    }
-}
-
-pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Result<(), String> {
-    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("Discord login is already running".into());
-    }
-    AUTH_CANCELLED.store(false, Ordering::SeqCst);
-    let _guard = AuthGuard;
-    let token = clean_token(&input)?;
-    complete_token_login(shared, dir, token).await
-}
-
-pub async fn link_token_page(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
-    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("Discord login is already running".into());
-    }
-    AUTH_CANCELLED.store(false, Ordering::SeqCst);
-    let _guard = AuthGuard;
-    let page = TokenPage::serve().await?;
-    publish_token_qr(&shared, &page.url)?;
-    publish(
-        &shared,
-        "auth_status",
-        &["OPEN TOKEN PAGE IN BROWSER".into()],
-    );
-    notify("Yapfast", "Open the QR or link to paste your Discord token");
-    let input = tokio::select! {
-        input = page.token() => input?,
-        _ = wait_for_auth_cancel() => {
-            return Err("Discord login was cancelled".into());
-        }
-    };
-    clear_qr(&shared);
-    let token = clean_token(&input)?;
-    complete_token_login(shared, dir, token).await
-}
-
-fn clean_token(input: &str) -> Result<String, String> {
-    let token = input.trim().trim_matches(['"', '\'']).trim();
-    if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace) {
-        return Err("That doesn't look like a Discord token".into());
-    }
-    Ok(token.to_owned())
-}
-
-async fn complete_token_login(
-    shared: Arc<Shared>,
-    dir: PathBuf,
-    token: String,
-) -> Result<(), String> {
-    log_msg("auth: validating pasted Discord token");
-    publish(&shared, "auth_status", &["CHECKING TOKEN".into()]);
-    let client = new_http_client()?;
-    tokio::select! {
-        _ = learn_build_number(&client) => {}
-        _ = wait_for_auth_cancel() => {
-            return Err("Discord login was cancelled".into());
-        }
-    }
-    validate_token(&client, &shared, &token).await?;
-    if AUTH_CANCELLED.load(Ordering::SeqCst) {
-        return Err("Discord login was cancelled".into());
-    }
-    save_token(&dir, &token)?;
-    start_notification_poller(shared.clone());
-    clear_qr(&shared);
-    publish(&shared, "auth_status", &["LINKED".into()]);
-    notify("Yapfast", "Discord account linked");
-    Ok(())
-}
-
-async fn validate_token(client: &Client, shared: &Shared, token: &str) -> Result<(), String> {
-    const TRIES: usize = 3;
-    let mut solved: Option<(Captcha, String)> = None;
-    for shown in 0..=TRIES {
-        let mut request = client
-            .get(format!("{}/users/@me", api_base()))
-            .header("Authorization", token)
-            .header("X-Super-Properties", super_properties())
-            .header("X-Discord-Locale", "en-US")
-            .header("X-Discord-Timezone", get_timezone())
-            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-        if let Some((captcha, solution)) = &solved {
-            for (name, value) in captcha.headers(solution) {
-                request = request.header(name, value);
-            }
-        }
-        let response = tokio::select! {
-            response = request.send() => {
-                response.map_err(|_| "Could not reach Discord to check the token".to_owned())?
-            }
-            _ = wait_for_auth_cancel() => {
+            "cancel" => {
+                trace::log("the phone cancelled the login");
                 return Err("Discord login was cancelled".into());
             }
-        };
-        let status = response.status();
-        let text = tokio::select! {
-            text = response.text() => {
-                text.map_err(|_| "Discord returned an unreadable token response".to_owned())?
-            }
-            _ = wait_for_auth_cancel() => {
-                return Err("Discord login was cancelled".into());
-            }
-        };
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if status.is_success() {
-            if AUTH_CANCELLED.load(Ordering::SeqCst) {
-                return Err("Discord login was cancelled".into());
-            }
-            return Ok(());
+            "heartbeat_ack" => {}
+            other => trace::log(&format!("(ignored op {other:?})")),
         }
-        if let Some(captcha) = Captcha::from_body(&value) {
-            if shown == TRIES {
-                return Err("Discord did not accept the captcha. Try again.".into());
-            }
-            let page = Page::serve(&captcha).await?;
-            publish_qr(shared, &page.url)?;
-            publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
-            let solution = tokio::select! {
-                solution = page.solution() => solution?,
-                _ = wait_for_auth_cancel() => {
-                    return Err("Discord login was cancelled".into());
-                }
-            };
-            solved = Some((captcha, solution));
-            clear_qr(shared);
-            publish(shared, "auth_status", &["CHECKING TOKEN".into()]);
-            continue;
-        }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err("Discord didn't accept that token".into());
-        }
-        let message = value["message"].as_str().unwrap_or("no details");
-        return Err(format!(
-            "Discord couldn't check the token: {message} (HTTP {})",
-            status.as_u16()
-        ));
     }
-    unreachable!("last captcha returns")
-}
-
-pub(crate) fn start_notification_poller(shared: Arc<Shared>) {
-    if NOTIFIER_STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let active = ACTIVE_CHANNEL
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone();
-            if let Some((dir, channel)) = active {
-                let _ = messages(&dir, &shared, &channel).await;
-            }
-        }
-    });
 }
 
 enum LoginError {
@@ -769,6 +763,11 @@ async fn trade_ticket(
     let mut solved: Option<(Captcha, String)> = None;
     for shown in 0..=TRIES {
         let solution = solved.as_ref().map(|(c, s)| (c, s.as_str()));
+        trace::log(&format!(
+            "ticket trade attempt {} ({})",
+            shown + 1,
+            if solution.is_some() { "with captcha answer" } else { "no captcha" }
+        ));
         match remote_auth_login(client, ticket, solution).await {
             Ok(encrypted) => return Ok(TicketTrade::Token(encrypted)),
             Err(LoginError::InvalidTicket) if solved.is_some() => {
@@ -778,43 +777,69 @@ async fn trade_ticket(
                 return Err("Discord rejected the login ticket before captcha".into());
             }
             Err(LoginError::Cancelled) => {
+                trace::log("cancelled during the ticket trade");
                 return Err("Discord login was cancelled".into());
             }
             Err(LoginError::Captcha(captcha)) => {
                 if shown == TRIES {
+                    trace::log("giving up: Discord kept asking for a captcha");
                     return Err("Discord did not accept the captcha. Try again.".into());
                 }
                 let page = Page::serve(&captcha).await?;
-                log_msg(&format!("auth: captcha page at {}", page.url));
+                trace::log(&format!("captcha page for the phone: {}", page.url));
                 publish_qr(shared, &page.url)?;
                 publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
                 notify("Yapfast", "Solve the Discord captcha on your phone");
                 let solution = page.solution();
                 tokio::pin!(solution);
                 let mut open = true;
+                let waited = std::time::Instant::now();
                 let sol = loop {
                     tokio::select! {
                         _ = wait_for_auth_cancel() => {
+                            trace::log("cancelled while waiting for the captcha");
                             return Err("Discord login was cancelled".into());
                         }
-                        solution = &mut solution => break solution?,
+                        solution = &mut solution => match solution {
+                            Ok(solution) => break solution,
+                            Err(error) => {
+                                trace::log(&format!("captcha page ended: {error}"));
+                                return Err(error);
+                            }
+                        },
                         _ = heartbeat.tick(), if open => {
                             open = socket
                                 .send(Message::Text(json!({"op": "heartbeat"}).to_string().into()))
                                 .await
                                 .is_ok();
+                            trace::log(&format!("-> heartbeat during captcha ({})", if open { "ok" } else { "FAILED: login socket closed" }));
                         }
                         message = socket.next(), if open => {
-                            open = matches!(message, Some(Ok(_)));
+                            match &message {
+                                Some(Ok(Message::Text(text))) => {
+                                    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+                                    if value["op"] != "heartbeat_ack" {
+                                        trace::log(&format!("<- during captcha: {}", trace::redacted(&value)));
+                                    }
+                                }
+                                Some(Ok(Message::Close(frame))) => trace::log(&format!(
+                                    "<- login socket CLOSED during captcha: {:?}",
+                                    frame.as_ref().map(|f| (u16::from(f.code), f.reason.to_string()))
+                                )),
+                                Some(Err(error)) => trace::log(&format!("<- login socket ERROR during captcha: {}", trace::chain(error))),
+                                None => trace::log("<- login socket ended during captcha"),
+                                Some(Ok(_)) => {}
+                            }
+                            open = matches!(message, Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))));
                         }
                     }
                 };
-                let sol_len = sol.len();
-                solved = Some((captcha, sol));
-                log_msg(&format!(
-                    "auth: captcha solution received ({} chars)",
-                    sol_len
+                trace::log(&format!(
+                    "captcha answer received after {} s: {}",
+                    waited.elapsed().as_secs(),
+                    trace::secret(&sol)
                 ));
+                solved = Some((captcha, sol));
                 clear_qr(shared);
                 publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
             }
@@ -830,32 +855,45 @@ async fn remote_auth_login(
     solved: Option<(&Captcha, &str)>,
 ) -> Result<String, LoginError> {
     let body = json!({"ticket": ticket});
+    let url = format!("{}/users/@me/remote-auth/login", api_base());
     let mut request = client
-        .post(format!("{}/users/@me/remote-auth/login", api_base()))
+        .post(&url)
         .header("X-Super-Properties", super_properties())
         .header("X-Discord-Locale", "en-US")
         .header("X-Discord-Timezone", get_timezone())
         .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .json(&body);
+    let mut sent = vec!["X-Super-Properties", "X-Discord-Locale", "X-Discord-Timezone"];
     if let Some((captcha, solution)) = solved {
         for (name, value) in captcha.headers(solution) {
+            sent.push(name);
             request = request.header(name, value);
         }
     }
+    trace::log(&format!(
+        "-> POST {url} headers [{}] build {} tz {}",
+        sent.join(", "),
+        current_build_number(),
+        get_timezone()
+    ));
+    let started = std::time::Instant::now();
     let response = tokio::select! {
         response = request.send() => {
-            response.map_err(|_| LoginError::Failed("Could not exchange Discord login ticket".to_owned()))?
+            response.map_err(|error| {
+                trace::log(&format!("POST FAILED after {} ms: {} | {error:?}", started.elapsed().as_millis(), trace::chain(&error)));
+                LoginError::Failed(format!("Could not exchange Discord login ticket: {}", trace::chain(&error)))
+            })?
         }
         _ = wait_for_auth_cancel() => {
             return Err(LoginError::Cancelled);
         }
     };
     let status = response.status();
-    let cookies = response
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .count();
+    trace::log(&format!(
+        "<- {} in {} ms",
+        trace::response_head(&response),
+        started.elapsed().as_millis()
+    ));
     let text = tokio::select! {
         text = response.text() => text.unwrap_or_default(),
         _ = wait_for_auth_cancel() => {
@@ -863,21 +901,25 @@ async fn remote_auth_login(
         }
     };
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    log_msg(&format!(
-        "auth: login POST returned HTTP {} ({cookies} cookies)",
-        status.as_u16()
-    ));
+    if value.is_null() {
+        trace::log(&format!("<- body (not JSON): {}", trace::short(&text, 300)));
+    } else {
+        trace::log(&format!("<- body: {}", trace::redacted(&value)));
+    }
     if !status.is_success() {
         if let Some(captcha) = Captcha::from_body(&value) {
-            log_msg(&format!(
-                "auth: Discord asked for hCaptcha (rqdata={}, rqtoken={}, session={})",
-                captcha.rqdata.is_some(),
-                captcha.rqtoken.is_some(),
-                captcha.session_id.is_some()
+            trace::log(&format!(
+                "Discord wants hCaptcha: sitekey {} errors {} rqdata {} rqtoken {} session {}",
+                captcha.sitekey,
+                value["captcha_key"],
+                captcha.rqdata.as_deref().map_or("no".into(), |v| format!("{} chars", v.len())),
+                captcha.rqtoken.as_deref().map_or("no".into(), |v| format!("{} chars", v.len())),
+                if captcha.session_id.is_some() { "yes" } else { "no" },
             ));
             return Err(LoginError::Captcha(captcha));
         }
         if status == StatusCode::NOT_FOUND && value["code"].as_u64() == Some(20042) {
+            trace::log("ticket is no longer valid (code 20042)");
             return Err(LoginError::InvalidTicket);
         }
         let message = value["message"]
@@ -890,135 +932,475 @@ async fn remote_auth_login(
                     text.as_str()
                 }
             });
+        trace::log(&format!("login REFUSED: {message} (code {})", value["code"]));
         return Err(LoginError::Failed(format!(
-            "Discord login was refused: {message} (HTTP {})",
+            "Discord login was refused: {} (HTTP {})",
+            trace::short(message, 160),
             status.as_u16()
         )));
     }
     value["encrypted_token"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| LoginError::Failed("Discord did not return a login token".to_owned()))
+        .ok_or_else(|| {
+            trace::log("success answer without encrypted_token");
+            LoginError::Failed("Discord did not return a login token".to_owned())
+        })
+}
+
+pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Result<(), String> {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("Discord login is already running".into());
+    }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
+    let _guard = AuthGuard;
+    trace::begin("token (typed)");
+    let token = clean_token(&input).inspect_err(|error| trace::log(error))?;
+    complete_token_login(shared, dir, token).await
+}
+
+pub async fn link_token_page(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("Discord login is already running".into());
+    }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
+    let _guard = AuthGuard;
+    trace::begin("token page");
+    let page = TokenPage::serve().await.inspect_err(|error| trace::log(error))?;
+    trace::log(&format!("token page at {}", page.url));
+    publish_token_qr(&shared, &page.url)?;
+    publish(
+        &shared,
+        "auth_status",
+        &["OPEN TOKEN PAGE IN BROWSER".into()],
+    );
+    notify("Yapfast", "Open the QR or link to paste your Discord token");
+    let input = tokio::select! {
+        input = page.token() => input.inspect_err(|error| trace::log(error))?,
+        _ = wait_for_auth_cancel() => {
+            trace::log("cancelled while waiting for the token page");
+            return Err("Discord login was cancelled".into());
+        }
+    };
+    clear_qr(&shared);
+    trace::log(&format!("token received from the page: {}", trace::secret(&input)));
+    let token = clean_token(&input).inspect_err(|error| trace::log(error))?;
+    complete_token_login(shared, dir, token).await
+}
+
+fn clean_token(input: &str) -> Result<String, String> {
+    let token = input.trim().trim_matches(['"', '\'']).trim();
+    if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+        return Err("That doesn't look like a Discord token".into());
+    }
+    Ok(token.to_owned())
+}
+
+async fn complete_token_login(
+    shared: Arc<Shared>,
+    dir: PathBuf,
+    token: String,
+) -> Result<(), String> {
+    trace::log(&format!("checking token {}", trace::secret(&token)));
+    publish(&shared, "auth_status", &["CHECKING TOKEN".into()]);
+    let client = new_http_client().inspect_err(|error| trace::log(&format!("HTTPS client FAILED: {error}")))?;
+    tokio::select! {
+        _ = trace_environment(&client) => {}
+        _ = wait_for_auth_cancel() => {
+            return Err("Discord login was cancelled".into());
+        }
+    }
+    validate_token(&client, &shared, &token).await?;
+    if AUTH_CANCELLED.load(Ordering::SeqCst) {
+        return Err("Discord login was cancelled".into());
+    }
+    save_token(&dir, &token)?;
+    start_session(shared.clone(), &dir);
+    clear_qr(&shared);
+    publish(&shared, "auth_status", &["LINKED".into()]);
+    notify("Yapfast", "Discord account linked");
+    trace::log("===== LINKED =====");
+    Ok(())
+}
+
+async fn validate_token(client: &Client, shared: &Shared, token: &str) -> Result<(), String> {
+    const TRIES: usize = 3;
+    let mut solved: Option<(Captcha, String)> = None;
+    for shown in 0..=TRIES {
+        let mut request = client
+            .get(format!("{}/users/@me", api_base()))
+            .header("Authorization", token)
+            .header("X-Super-Properties", super_properties())
+            .header("X-Discord-Locale", "en-US")
+            .header("X-Discord-Timezone", get_timezone())
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        if let Some((captcha, solution)) = &solved {
+            for (name, value) in captcha.headers(solution) {
+                request = request.header(name, value);
+            }
+        }
+        trace::log(&format!("-> GET /users/@me (attempt {})", shown + 1));
+        let started = std::time::Instant::now();
+        let response = tokio::select! {
+            response = request.send() => {
+                response.map_err(|error| {
+                    trace::log(&format!("GET /users/@me FAILED: {} | {error:?}", trace::chain(&error)));
+                    format!("Could not reach Discord to check the token: {}", trace::chain(&error))
+                })?
+            }
+            _ = wait_for_auth_cancel() => {
+                return Err("Discord login was cancelled".into());
+            }
+        };
+        let status = response.status();
+        trace::log(&format!("<- {} in {} ms", trace::response_head(&response), started.elapsed().as_millis()));
+        let text = tokio::select! {
+            text = response.text() => {
+                text.map_err(|_| "Discord returned an unreadable token response".to_owned())?
+            }
+            _ = wait_for_auth_cancel() => {
+                return Err("Discord login was cancelled".into());
+            }
+        };
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if status.is_success() {
+            trace::log(&format!(
+                "token belongs to {:?} (id {})",
+                value["username"].as_str().unwrap_or("?"),
+                value["id"].as_str().unwrap_or("?")
+            ));
+        } else {
+            trace::log(&format!("<- body: {}", trace::redacted(&value)));
+        }
+        if status.is_success() {
+            if AUTH_CANCELLED.load(Ordering::SeqCst) {
+                return Err("Discord login was cancelled".into());
+            }
+            return Ok(());
+        }
+        if let Some(captcha) = Captcha::from_body(&value) {
+            if shown == TRIES {
+                return Err("Discord did not accept the captcha. Try again.".into());
+            }
+            trace::log(&format!("Discord wants hCaptcha for the token check: errors {}", value["captcha_key"]));
+            let page = Page::serve(&captcha).await?;
+            trace::log(&format!("captcha page for the phone: {}", page.url));
+            publish_qr(shared, &page.url)?;
+            publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
+            let solution = tokio::select! {
+                solution = page.solution() => solution.inspect_err(|error| trace::log(error))?,
+                _ = wait_for_auth_cancel() => {
+                    return Err("Discord login was cancelled".into());
+                }
+            };
+            solved = Some((captcha, solution));
+            clear_qr(shared);
+            publish(shared, "auth_status", &["CHECKING TOKEN".into()]);
+            continue;
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("Discord didn't accept that token".into());
+        }
+        let message = value["message"].as_str().unwrap_or("no details");
+        return Err(format!(
+            "Discord couldn't check the token: {message} (HTTP {})",
+            status.as_u16()
+        ));
+    }
+    unreachable!("last captcha returns")
+}
+
+
+// ------------------------------------------------------------ app requests
+//
+// The gateway keeps the account's servers, DMs, friends and read states in
+// the store. Before it is ready (or when it cannot connect) the same lists
+// come from Discord's REST API into the store, so every request reads one
+// source.
+
+pub(crate) fn stored_token(dir: &Path) -> Result<String, String> {
+    discord_token(dir)
+}
+
+/// Starts the live session for a saved login.
+pub(crate) fn start_session(shared: Arc<Shared>, dir: &Path) {
+    if has_saved_token(dir) && test_server().is_none() {
+        crate::discord_gateway::start(shared, dir.to_path_buf());
+    }
+}
+
+fn publish_lines(shared: &Shared, lines: Vec<(String, Vec<String>)>) {
+    for (verb, args) in lines {
+        shared.publish(&verb, &args);
+    }
+}
+
+static BOOTSTRAP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Fills the store from REST unless the gateway already did.
+async fn ensure_loaded(dir: &Path) -> Result<(), String> {
+    if store().ready || store().me.is_some() {
+        return Ok(());
+    }
+    let _busy = BOOTSTRAP.lock().await;
+    if store().ready || store().me.is_some() {
+        return Ok(());
+    }
+    let token = discord_token(dir)?;
+    let me = request(Method::GET, "/users/@me", &token, None).await?;
+    let guilds = request(Method::GET, "/users/@me/guilds?limit=200", &token, None).await?;
+    let private = request(Method::GET, "/users/@me/channels", &token, None).await?;
+    let relationships = request(Method::GET, "/users/@me/relationships", &token, None)
+        .await
+        .unwrap_or(Value::Array(vec![]));
+    let mut store = store();
+    if store.ready {
+        return Ok(());
+    }
+    store.me = discord_store::User::from_value(&me);
+    store.learn_user(&me);
+    if store.status.is_empty() {
+        store.status = "online".into();
+    }
+    store.guilds = guilds
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(discord_store::guild_from)
+        .collect();
+    store.private.clear();
+    for channel in private.as_array().into_iter().flatten() {
+        for user in channel["recipients"].as_array().into_iter().flatten() {
+            store.learn_user(user);
+        }
+        if let Some(channel) = discord_store::private_from(channel) {
+            store.private.push(channel);
+        }
+    }
+    store.relationships.clear();
+    for relationship in relationships.as_array().into_iter().flatten() {
+        store.relationship(relationship);
+    }
+    Ok(())
+}
+
+pub async fn me(dir: &Path, shared: &Shared) -> Result<(), String> {
+    ensure_loaded(dir).await?;
+    let line = crate::discord_gateway::me_line(&store());
+    if let Some(line) = line {
+        shared.publish("me", &line);
+    }
+    let state = if crate::discord_gateway::ready() { "ready" } else { "connecting" };
+    shared.publish("gateway", &[state.into()]);
+    Ok(())
 }
 
 pub async fn guilds(dir: &Path, shared: &Shared) -> Result<(), String> {
-    let token = discord_token(dir)?;
-    let value = request(
-        Method::GET,
-        "/users/@me/guilds?with_counts=true",
-        &token,
-        None,
-    )
-    .await?;
-    let list = value
-        .as_array()
-        .ok_or_else(|| "Discord returned an invalid server list".to_owned())?;
-    publish(shared, "guilds_begin", &[]);
-    for guild in list {
-        let (Some(id), Some(name)) = (guild["id"].as_str(), guild["name"].as_str()) else {
-            continue;
-        };
-        publish(shared, "guild", &[id.to_owned(), name.to_owned()]);
-    }
-    publish(shared, "guilds_end", &[]);
+    ensure_loaded(dir).await?;
+    let lines = store().guild_lines();
+    publish_lines(shared, lines);
+    Ok(())
+}
+
+pub async fn dms(dir: &Path, shared: &Shared) -> Result<(), String> {
+    ensure_loaded(dir).await?;
+    let lines = store().dm_lines();
+    publish_lines(shared, lines);
+    Ok(())
+}
+
+pub async fn friends(dir: &Path, shared: &Shared) -> Result<(), String> {
+    ensure_loaded(dir).await?;
+    let lines = store().friend_lines();
+    publish_lines(shared, lines);
     Ok(())
 }
 
 pub async fn channels(dir: &Path, shared: &Shared, guild: &str) -> Result<(), String> {
-    let token = discord_token(dir)?;
-    let value = request(
-        Method::GET,
-        &format!("/guilds/{guild}/channels"),
-        &token,
-        None,
-    )
-    .await?;
-    let list = value
-        .as_array()
-        .ok_or_else(|| "Discord returned an invalid channel list".to_owned())?;
-    publish(shared, "channels_begin", &[guild.to_owned()]);
-    for channel in list {
-        let (Some(id), Some(name)) = (channel["id"].as_str(), channel["name"].as_str()) else {
-            continue;
-        };
-        let kind = channel["type"].as_i64().unwrap_or(-1);
-        if !matches!(kind, 0 | 2 | 5 | 13 | 15 | 16) {
-            continue;
+    ensure_loaded(dir).await?;
+    let missing = store()
+        .guild(guild)
+        .is_none_or(|known| known.channels.is_empty());
+    if missing {
+        let token = discord_token(dir)?;
+        let value = request(Method::GET, &format!("/guilds/{guild}/channels"), &token, None).await?;
+        let list: Vec<discord_store::Channel> = value
+            .as_array()
+            .ok_or_else(|| "Discord returned an invalid channel list".to_owned())?
+            .iter()
+            .filter_map(discord_store::channel_from)
+            .collect();
+        let mut store = store();
+        match store.guilds.iter_mut().find(|known| known.id == guild) {
+            Some(known) => known.channels = list,
+            None => store.guilds.push(discord_store::Guild {
+                id: guild.to_owned(),
+                channels: list,
+                ..Default::default()
+            }),
         }
-        let voice = matches!(kind, 2 | 13);
-        publish(
-            shared,
-            "channel",
-            &[
-                id.to_owned(),
-                name.to_owned(),
-                if voice { "voice" } else { "text" }.to_owned(),
-            ],
-        );
     }
-    publish(shared, "channels_end", &[]);
+    let lines = store().channel_lines(guild);
+    match lines {
+        Some(lines) => publish_lines(shared, lines),
+        None => {
+            shared.publish("channels_begin", &[guild.to_owned()]);
+            shared.publish("channels_end", &[guild.to_owned()]);
+        }
+    }
     Ok(())
 }
 
-pub async fn messages(dir: &Path, shared: &Shared, channel: &str) -> Result<(), String> {
-    *ACTIVE_CHANNEL
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) =
-        Some((dir.to_path_buf(), channel.to_owned()));
+const PAGE: usize = 50;
+
+fn publish_messages(shared: &Shared, channel: &str, mode: &str, list: &[Value], more: bool) {
+    let rows: Vec<Vec<String>> = {
+        let store = store();
+        list.iter()
+            .filter_map(|message| discord_store::message_fields(message, store.me_id(), Some(&store)))
+            .collect()
+    };
+    shared.publish("messages_begin", &[channel.to_owned(), mode.to_owned()]);
+    for fields in rows {
+        let mut args = Vec::with_capacity(fields.len() + 1);
+        args.push(channel.to_owned());
+        args.extend(fields);
+        shared.publish("message", &args);
+    }
+    shared.publish(
+        "messages_end",
+        &[channel.to_owned(), discord_store::flag(more)],
+    );
+}
+
+async fn fetch_messages(dir: &Path, channel: &str, before: Option<&str>) -> Result<Vec<Value>, String> {
     let token = discord_token(dir)?;
-    let value = request(
+    let path = match before {
+        Some(before) => format!("/channels/{channel}/messages?limit={PAGE}&before={before}"),
+        None => format!("/channels/{channel}/messages?limit={PAGE}"),
+    };
+    let value = request(Method::GET, &path, &token, None).await?;
+    let mut list = match value {
+        Value::Array(list) => list,
+        _ => return Err("Discord returned an invalid message list".into()),
+    };
+    list.reverse();
+    let mut store = store();
+    for message in &list {
+        store.learn_user(&message["author"]);
+    }
+    Ok(list)
+}
+
+pub async fn messages(dir: &Path, shared: &Shared, channel: &str) -> Result<(), String> {
+    let list = fetch_messages(dir, channel, None).await?;
+    let more = list.len() >= PAGE;
+    store().messages = Some((channel.to_owned(), list.clone()));
+    publish_messages(shared, channel, "replace", &list, more);
+    Ok(())
+}
+
+pub async fn older(dir: &Path, shared: &Shared, channel: &str, before: &str) -> Result<(), String> {
+    let list = fetch_messages(dir, channel, Some(before)).await?;
+    let more = list.len() >= PAGE;
+    {
+        let mut store = store();
+        if let Some((open, cached)) = store.messages.as_mut() {
+            if open == channel {
+                let mut joined = list.clone();
+                joined.append(cached);
+                *cached = joined;
+            }
+        }
+    }
+    publish_messages(shared, channel, "older", &list, more);
+    Ok(())
+}
+
+pub async fn pins(dir: &Path, shared: &Shared, channel: &str) -> Result<(), String> {
+    let token = discord_token(dir)?;
+    let list = match request(
         Method::GET,
-        &format!("/channels/{channel}/messages?limit={PAGE_SIZE}"),
+        &format!("/channels/{channel}/messages/pins?limit={PAGE}"),
         &token,
         None,
     )
-    .await?;
-    let mut list = value
-        .as_array()
-        .cloned()
-        .ok_or_else(|| "Discord returned an invalid message list".to_owned())?;
-    list.reverse();
-    publish(shared, "messages_begin", &[channel.to_owned()]);
-    let mut latest = None;
-    let mut latest_author = None;
-    for message in list {
-        let (Some(id), Some(content)) = (message["id"].as_str(), message["content"].as_str())
-        else {
-            continue;
-        };
-        let author = message["author"]["global_name"]
-            .as_str()
-            .or_else(|| message["author"]["username"].as_str())
-            .unwrap_or("UNKNOWN");
-        let timestamp = message["timestamp"].as_str().unwrap_or("");
-        publish(
-            shared,
-            "message",
-            &[
-                id.to_owned(),
-                author.to_owned(),
-                timestamp.to_owned(),
-                content.to_owned(),
-            ],
-        );
-        latest = Some(id.to_owned());
-        latest_author = Some(author.to_owned());
+    .await
+    {
+        Ok(value) => value["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| item["message"].clone())
+            .collect::<Vec<_>>(),
+        Err(_) => request(Method::GET, &format!("/channels/{channel}/pins"), &token, None)
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let rows: Vec<Vec<String>> = {
+        let store = store();
+        list.iter()
+            .filter_map(|message| discord_store::message_fields(message, store.me_id(), Some(&store)))
+            .collect()
+    };
+    shared.publish("pins_begin", &[channel.to_owned()]);
+    for fields in rows {
+        let mut args = vec![channel.to_owned()];
+        args.extend(fields);
+        shared.publish("pin", &args);
     }
-    publish(shared, "messages_end", &[]);
-    if let (Some(id), Some(author)) = (latest, latest_author) {
-        let previous = LAST_MESSAGE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(channel)
-            .cloned();
-        if previous.as_ref().is_some_and(|previous| previous != &id) {
-            notify("Yapfast message", &format!("New message from {author}"));
-        }
-        remember_message(channel, &id);
-    }
+    shared.publish("pins_end", &[channel.to_owned()]);
     Ok(())
+}
+
+/// A message this account sent or changed: into the open channel's cache
+/// and to the app at once, before the gateway echoes it.
+fn upsert_own(shared: &Shared, channel: &str, message: &Value) {
+    if message["id"].as_str().is_none() {
+        return;
+    }
+    let fields = {
+        let mut store = store();
+        if let Some((open, cached)) = store.messages.as_mut() {
+            if open == channel {
+                match cached.iter_mut().find(|known| known["id"] == message["id"]) {
+                    Some(known) => *known = message.clone(),
+                    None => cached.push(message.clone()),
+                }
+            }
+        }
+        if let Some(id) = message["id"].as_str() {
+            let id = discord_store::snowflake(&Value::String(id.to_owned()));
+            store.message_created(channel, id, true, false);
+        }
+        discord_store::message_fields(message, store.me_id(), Some(&store))
+    };
+    if let Some(fields) = fields {
+        let mut args = vec![channel.to_owned()];
+        args.extend(fields);
+        shared.publish("message_up", &args);
+    }
+}
+
+fn check_content(content: &str) -> Result<&str, String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Err("Message is empty".into());
+    }
+    if content.chars().count() > 2000 {
+        return Err("Discord messages can be at most 2000 characters".into());
+    }
+    Ok(content)
+}
+
+fn nonce() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default();
+    (millis.saturating_sub(1_420_070_400_000) << 22).to_string()
 }
 
 pub async fn send_message(
@@ -1026,79 +1408,461 @@ pub async fn send_message(
     shared: &Shared,
     channel: &str,
     content: &str,
+    reply_to: Option<&str>,
 ) -> Result<(), String> {
-    let content = content.trim();
-    if content.is_empty() {
-        return Err("Message is empty".into());
-    }
-    if content.len() > 2000 {
-        return Err("Discord messages can be at most 2000 bytes".into());
-    }
+    let content = check_content(content)?;
     let token = discord_token(dir)?;
+    let mut body = json!({"content": content, "nonce": nonce(), "tts": false, "flags": 0});
+    if let Some(reply) = reply_to {
+        body["message_reference"] = json!({"channel_id": channel, "message_id": reply});
+    }
     let value = request(
         Method::POST,
         &format!("/channels/{channel}/messages"),
         &token,
+        Some(body),
+    )
+    .await?;
+    upsert_own(shared, channel, &value);
+    crate::discord_gateway::publish_unread(shared, channel);
+    Ok(())
+}
+
+pub async fn edit_message(
+    dir: &Path,
+    shared: &Shared,
+    channel: &str,
+    message: &str,
+    content: &str,
+) -> Result<(), String> {
+    let content = check_content(content)?;
+    let token = discord_token(dir)?;
+    let value = request(
+        Method::PATCH,
+        &format!("/channels/{channel}/messages/{message}"),
+        &token,
         Some(json!({"content": content})),
     )
     .await?;
-    if let (Some(id), Some(author), Some(body)) = (
-        value["id"].as_str(),
-        value["author"]["username"].as_str(),
-        value["content"].as_str(),
-    ) {
-        remember_message(channel, id);
-        publish(
-            shared,
-            "message",
-            &[
-                id.to_owned(),
-                author.to_owned(),
-                value["timestamp"].as_str().unwrap_or("").to_owned(),
-                body.to_owned(),
-            ],
-        );
+    upsert_own(shared, channel, &value);
+    Ok(())
+}
+
+pub async fn delete_message(dir: &Path, shared: &Shared, channel: &str, message: &str) -> Result<(), String> {
+    let token = discord_token(dir)?;
+    request(
+        Method::DELETE,
+        &format!("/channels/{channel}/messages/{message}"),
+        &token,
+        None,
+    )
+    .await?;
+    if let Some((open, cached)) = store().messages.as_mut() {
+        if open == channel {
+            cached.retain(|known| known["id"].as_str() != Some(message));
+        }
+    }
+    shared.publish("message_del", &[channel.to_owned(), message.to_owned()]);
+    Ok(())
+}
+
+pub async fn react(
+    dir: &Path,
+    shared: &Shared,
+    channel: &str,
+    message: &str,
+    emoji: &str,
+    add: bool,
+) -> Result<(), String> {
+    if emoji.is_empty() || emoji.len() > 64 {
+        return Err("Invalid reaction".into());
+    }
+    let token = discord_token(dir)?;
+    let encoded: String = url::form_urlencoded::byte_serialize(emoji.as_bytes()).collect();
+    let method = if add { Method::PUT } else { Method::DELETE };
+    request(
+        method,
+        &format!("/channels/{channel}/messages/{message}/reactions/{encoded}/@me?location=Message&type=0"),
+        &token,
+        None,
+    )
+    .await?;
+    if !crate::discord_gateway::ready() {
+        let me = store().me_id().to_owned();
+        let event = json!({"user_id": me, "emoji": {"id": null, "name": emoji}});
+        crate::discord_gateway::change_cached(shared, channel, message, |cached| {
+            crate::discord_gateway::apply_reaction(cached, &event, &me, add)
+        });
     }
     Ok(())
 }
 
-fn remember_message(channel: &str, message: &str) {
-    LAST_MESSAGE
+pub async fn typing(dir: &Path, channel: &str) -> Result<(), String> {
+    let token = discord_token(dir)?;
+    request(Method::POST, &format!("/channels/{channel}/typing"), &token, None).await?;
+    Ok(())
+}
+
+pub async fn ack(dir: &Path, shared: &Shared, channel: &str, message: &str) -> Result<(), String> {
+    let id = discord_store::snowflake(&Value::String(message.to_owned()));
+    {
+        let store = store();
+        if store.reads.get(channel).is_some_and(|read| read.last >= id && read.mentions == 0) {
+            return Ok(());
+        }
+    }
+    let token = discord_token(dir)?;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default();
+    let days = millis.saturating_sub(1_420_070_400_000) / 86_400_000;
+    request(
+        Method::POST,
+        &format!("/channels/{channel}/messages/{message}/ack"),
+        &token,
+        Some(json!({"token": null, "last_viewed": days})),
+    )
+    .await?;
+    store().ack(channel, id);
+    crate::discord_gateway::publish_unread(shared, channel);
+    Ok(())
+}
+
+pub async fn open_dm(dir: &Path, shared: &Shared, user: &str) -> Result<(), String> {
+    let existing = store()
+        .private
+        .iter()
+        .find(|known| known.kind == 1 && known.recipients.len() == 1 && known.recipients[0] == user)
+        .map(|known| known.id.clone());
+    let channel = match existing {
+        Some(channel) => channel,
+        None => {
+            let token = discord_token(dir)?;
+            let value = request(
+                Method::POST,
+                "/users/@me/channels",
+                &token,
+                Some(json!({"recipients": [user]})),
+            )
+            .await?;
+            let mut store = store();
+            for recipient in value["recipients"].as_array().into_iter().flatten() {
+                store.learn_user(recipient);
+            }
+            let private = discord_store::private_from(&value)
+                .ok_or_else(|| "Discord did not open the conversation".to_owned())?;
+            let id = private.id.clone();
+            store.private.retain(|known| known.id != id);
+            store.private.push(private);
+            id
+        }
+    };
+    let lines = store().dm_lines();
+    publish_lines(shared, lines);
+    shared.publish("dm_open", &[channel]);
+    Ok(())
+}
+
+pub async fn set_status(dir: &Path, shared: &Shared, status: &str) -> Result<(), String> {
+    if !matches!(status, "online" | "idle" | "dnd" | "invisible") {
+        return Err("Unknown status".into());
+    }
+    let line = {
+        let mut store = store();
+        store.status = status.to_owned();
+        crate::discord_gateway::me_line(&store)
+    };
+    crate::discord_gateway::send(3, crate::discord_gateway::presence(status));
+    if let Some(line) = line {
+        shared.publish("me", &line);
+    }
+    // Keeps the choice for other sessions too; older accounts take it here.
+    let token = discord_token(dir)?;
+    let _ = request(
+        Method::PATCH,
+        "/users/@me/settings",
+        &token,
+        Some(json!({"status": status})),
+    )
+    .await;
+    Ok(())
+}
+
+pub fn focus(guild: &str, channel: &str) {
+    let guild = if guild == "0" { "" } else { guild };
+    let channel = if channel == "0" { "" } else { channel };
+    let changed = {
+        let mut store = store();
+        let changed = store.focus.0 != guild;
+        store.focus = (guild.to_owned(), channel.to_owned());
+        if store.messages.as_ref().is_some_and(|(open, _)| open != channel) {
+            store.messages = None;
+        }
+        changed
+    };
+    if changed {
+        crate::discord_gateway::subscribe(guild);
+    }
+}
+
+pub async fn answer_friend(dir: &Path, shared: &Shared, user: &str, accept: bool) -> Result<(), String> {
+    let token = discord_token(dir)?;
+    let context = STANDARD.encode(json!({"location": "Friends"}).to_string());
+    let path = format!("/users/@me/relationships/{user}");
+    let result = if accept {
+        request_with(
+            Method::PUT,
+            &path,
+            &token,
+            Some(json!({"confirm_stranger_request": true})),
+            &[("X-Context-Properties", context.as_str())],
+        )
+        .await
+    } else {
+        request_with(
+            Method::DELETE,
+            &path,
+            &token,
+            None,
+            &[("X-Context-Properties", context.as_str())],
+        )
+        .await
+    };
+    result?;
+    if !crate::discord_gateway::ready() {
+        let lines = {
+            let mut store = store();
+            if accept {
+                store.relationship(&json!({"id": user, "type": 1}));
+            } else {
+                store.remove_relationship(user);
+            }
+            store.friend_lines()
+        };
+        publish_lines(shared, lines);
+    }
+    Ok(())
+}
+
+/// Signs this login out of Discord and forgets it.
+pub async fn logout(dir: &Path, shared: &Shared) -> Result<(), String> {
+    if let Ok(token) = discord_token(dir) {
+        let _ = request(
+            Method::POST,
+            "/auth/logout",
+            &token,
+            Some(json!({"provider": null, "voip_provider": null})),
+        )
+        .await;
+    }
+    crate::discord_gateway::stop();
+    let _ = fs::remove_file(dir.join("discord-token"));
+    shared.publish("gateway", &["offline".into()]);
+    shared.publish("auth_status", &["LOGGED OUT".into()]);
+    log_msg("auth: logged out");
+    Ok(())
+}
+
+// ------------------------------------------------------------------ images
+
+const IMAGE_SIZE: u32 = 64;
+const IMAGE_BACKGROUND: (u32, u32, u32) = (0x1f, 0x23, 0x31);
+/// A decoded picture: width, height and RRGGBB hex.
+type Picture = (u32, u32, String);
+static IMAGE_CACHE: OnceLock<Mutex<HashMap<String, Picture>>> = OnceLock::new();
+static IMAGE_DOWNLOADS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+fn image_url(kind: &str, id: &str, hash: &str) -> Option<String> {
+    let safe = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    if !safe(id) || !safe(hash) {
+        return None;
+    }
+    match kind {
+        "guild" => Some(format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size={IMAGE_SIZE}")),
+        "user" => Some(format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size={IMAGE_SIZE}")),
+        _ => None,
+    }
+}
+
+pub async fn image(shared: &Shared, kind: &str, id: &str, hash: &str) -> Result<(), String> {
+    let key = format!("{kind}:{id}:{hash}");
+    let cached = IMAGE_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .insert(channel.to_owned(), message.to_owned());
+        .get(&key)
+        .cloned();
+    let (width, height, pixels) = match cached {
+        Some(found) => found,
+        None => {
+            if test_server().is_some() {
+                return Ok(());
+            }
+            let url = image_url(kind, id, hash).ok_or_else(|| "invalid image".to_owned())?;
+            let _permit = IMAGE_DOWNLOADS
+                .get_or_init(|| tokio::sync::Semaphore::new(6))
+                .acquire()
+                .await
+                .map_err(|_| "image downloads stopped".to_owned())?;
+            let bytes = download(&url).await.ok_or_else(|| "image download failed".to_owned())?;
+            let decoded = decode_image(&bytes).ok_or_else(|| "image could not be read".to_owned())?;
+            let mut cache = IMAGE_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if cache.len() > 400 {
+                cache.clear();
+            }
+            cache.insert(key.clone(), decoded.clone());
+            decoded
+        }
+    };
+    shared.publish(
+        "image",
+        &[key, width.to_string(), height.to_string(), pixels],
+    );
+    Ok(())
 }
 
-async fn request(
+async fn download(url: &str) -> Option<Vec<u8>> {
+    const LIMIT: usize = 512 * 1024;
+    let client = http_client().ok()?;
+    let response = tokio::time::timeout(Duration::from_secs(12), client.get(url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !response.status().is_success() || response.content_length().is_some_and(|length| length > LIMIT as u64) {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(12), response.bytes())
+        .await
+        .ok()?
+        .ok()?;
+    (bytes.len() <= LIMIT).then(|| bytes.to_vec())
+}
+
+/// A PNG scaled to at most 64x64 with a box filter, as RRGGBB hex over the
+/// app's card colour.
+fn decode_image(bytes: &[u8]) -> Option<Picture> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 || info.width > 2048 || info.height > 2048 {
+        return None;
+    }
+    let width = info.width as usize;
+    let height = info.height as usize;
+    let mut output = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut output).ok()?;
+    let source = &output[..frame.buffer_size()];
+    let channels = match frame.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return None,
+    };
+    let stride = frame.line_size;
+    let scale = (width.max(height) as f32 / IMAGE_SIZE as f32).max(1.0);
+    let out_w = ((width as f32 / scale).round() as usize).clamp(1, IMAGE_SIZE as usize);
+    let out_h = ((height as f32 / scale).round() as usize).clamp(1, IMAGE_SIZE as usize);
+    let mut encoded = String::with_capacity(out_w * out_h * 6);
+    for oy in 0..out_h {
+        let y0 = oy * height / out_h;
+        let y1 = ((oy + 1) * height / out_h).max(y0 + 1);
+        for ox in 0..out_w {
+            let x0 = ox * width / out_w;
+            let x1 = ((ox + 1) * width / out_w).max(x0 + 1);
+            let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = y * stride + x * channels;
+                    let pixel = &source[at..at + channels];
+                    let (pr, pg, pb, alpha) = match channels {
+                        4 => (pixel[0], pixel[1], pixel[2], pixel[3]),
+                        3 => (pixel[0], pixel[1], pixel[2], 255),
+                        2 => (pixel[0], pixel[0], pixel[0], pixel[1]),
+                        _ => (pixel[0], pixel[0], pixel[0], 255),
+                    };
+                    let alpha = alpha as u32;
+                    let blend = |channel: u8, back: u32| (channel as u32 * alpha + back * (255 - alpha) + 127) / 255;
+                    r += blend(pr, IMAGE_BACKGROUND.0);
+                    g += blend(pg, IMAGE_BACKGROUND.1);
+                    b += blend(pb, IMAGE_BACKGROUND.2);
+                    count += 1;
+                }
+            }
+            encoded.push_str(&format!("{:02x}{:02x}{:02x}", r / count, g / count, b / count));
+        }
+    }
+    Some((out_w as u32, out_h as u32, encoded))
+}
+
+// ------------------------------------------------------------------- HTTP
+
+async fn request(method: Method, path: &str, token: &str, body: Option<Value>) -> Result<Value, String> {
+    request_with(method, path, token, body, &[]).await
+}
+
+async fn request_with(
     method: Method,
     path: &str,
     token: &str,
     body: Option<Value>,
+    headers: &[(&str, &str)],
 ) -> Result<Value, String> {
-    let mut builder = http_client()?
-        .request(method, format!("{}{path}", api_base()))
-        .header("Authorization", token)
-        .header("X-Super-Properties", super_properties())
-        .header("X-Discord-Locale", "en-US")
-        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-    if let Some(body) = body {
-        builder = builder.json(&body);
+    for attempt in 0..3 {
+        let mut builder = http_client()?
+            .request(method.clone(), format!("{}{path}", api_base()))
+            .timeout(Duration::from_secs(20))
+            .header("Authorization", token)
+            .header("X-Super-Properties", super_properties())
+            .header("X-Discord-Locale", "en-US")
+            .header("X-Discord-Timezone", get_timezone())
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        if let Some(body) = &body {
+            builder = builder.json(body);
+        } else if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+            builder = builder.header(header::CONTENT_LENGTH, "0");
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|_| "Could not reach Discord".to_owned())?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let value: Value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::Null)
+        };
+        if status == StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
+            let wait = value["retry_after"].as_f64().unwrap_or(1.0).clamp(0.1, 10.0);
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            continue;
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err("Discord login expired. Link the account again.".into());
+        }
+        if !status.is_success() {
+            return Err(match value["message"].as_str() {
+                Some(message) => format!("Discord: {message}"),
+                None => format!("Discord request failed (HTTP {})", status.as_u16()),
+            });
+        }
+        if value.is_null() && !text.trim().is_empty() {
+            return Err("Discord returned an unreadable response".into());
+        }
+        return Ok(value);
     }
-    let response = builder
-        .send()
-        .await
-        .map_err(|_| "Could not reach Discord".to_owned())?;
-    let status = response.status();
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|_| "Discord returned an unreadable response".to_owned())?;
-    if status == StatusCode::UNAUTHORIZED {
-        return Err("Discord login expired. Link the account again.".into());
-    }
-    if !status.is_success() {
-        return Err(format!("Discord request failed (HTTP {})", status.as_u16()));
-    }
-    Ok(value)
+    Err("Discord is busy; try again shortly".into())
 }

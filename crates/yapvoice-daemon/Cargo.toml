@@ -11,9 +11,11 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 ps5 = { git = "https://github.com/neokuze/ps5-rust", optional = true, features = ["notify"] }
 ps5-std-rt = { git = "https://github.com/neokuze/ps5-rust", optional = true }
 base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 cookie_store = { version = "0.22", features = ["serde_json"], optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
+png = { version = "0.17", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "cookies"], optional = true }
 rsa = { version = "0.9", features = ["getrandom"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
@@ -28,9 +30,11 @@ url = { version = "2", optional = true }
 default = []
 discord-text = [
   "dep:base64",
+  "dep:flate2",
   "dep:futures-util",
   "dep:cookie_store",
   "dep:qrcode",
+  "dep:png",
   "dep:reqwest",
   "dep:rsa",
   "dep:rustls",

@@ -71,7 +71,7 @@ fn joins_and_leaves_a_call() {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
-    writeln!(writer, "C 1 hello 1 {token} test").unwrap();
+    writeln!(writer, "C 1 hello 2 {token} test").unwrap();
     let welcome = read_until(&mut reader, "S 1 ok", 5);
     assert!(welcome.contains("S 1 ok"), "welcome missing: {welcome}");
 
@@ -130,7 +130,7 @@ fn call_survives_app_disconnect() {
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
-    writeln!(writer, "C 1 hello 1 {token} app").unwrap();
+    writeln!(writer, "C 1 hello 2 {token} app").unwrap();
     assert!(read_until(&mut reader, "S 1 ok", 5).contains("S 1 ok"));
     writeln!(writer, "C 2 join 42 99 Test%20Call").unwrap();
     assert!(read_until(&mut reader, "S 2 ok", 5).contains("S 2 ok"));
@@ -146,7 +146,7 @@ fn call_survives_app_disconnect() {
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
-    writeln!(writer, "C 10 hello 1 {token} app-again").unwrap();
+    writeln!(writer, "C 10 hello 2 {token} app-again").unwrap();
     let backlog = read_until(&mut reader, "state connected", 5);
     assert!(backlog.contains("S 10 ok"), "welcome missing: {backlog}");
     assert!(
@@ -162,5 +162,54 @@ fn call_survives_app_disconnect() {
     let output = child.wait_with_output().expect("daemon output");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("panic"), "daemon panicked: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refuses_an_app_of_another_protocol_version() {
+    let dir = std::env::temp_dir().join(format!("yapvoice-version-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = 17993u16;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yapvoice-daemon"))
+        .env("YAPVOICE_DIR", &dir)
+        .env("YAPVOICE_BACKEND", "mock")
+        .env("YAPVOICE_PORT", port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+
+    let mut token = String::new();
+    for _ in 0..50 {
+        if let Ok(value) = std::fs::read_to_string(dir.join("token")) {
+            token = value.trim().to_owned();
+            if !token.is_empty() {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(100));
+    }
+    assert!(!token.is_empty(), "daemon did not write a token");
+
+    let stream = connect_with_retry(port, 5);
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    writeln!(writer, "C 1 hello 1 {token} old-app").unwrap();
+    let answer = read_until(&mut reader, "S 1 err", 5);
+    assert!(answer.contains("S 1 err version"), "old app not refused: {answer}");
+
+    let stream = connect_with_retry(port, 5);
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    writeln!(writer, "C 1 hello 2 wrong-token app").unwrap();
+    let answer = read_until(&mut reader, "S 1 err", 5);
+    assert!(answer.contains("S 1 err auth"), "bad token not refused: {answer}");
+
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }

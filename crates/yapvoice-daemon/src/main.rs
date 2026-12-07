@@ -1,8 +1,14 @@
 mod config;
 #[cfg(feature = "discord-text")]
+mod auth_trace;
+#[cfg(feature = "discord-text")]
 mod discord_cookies;
 #[cfg(feature = "discord-text")]
 mod discord_captcha;
+#[cfg(feature = "discord-text")]
+mod discord_gateway;
+#[cfg(feature = "discord-text")]
+mod discord_store;
 #[cfg(feature = "discord-text")]
 mod discord_text;
 mod ipc;
@@ -45,6 +51,8 @@ fn main() {
 
     let (events, receiver) = mpsc::channel::<VoiceEvent>();
     let shared = std::sync::Arc::new(Shared::new());
+    #[cfg(feature = "discord-text")]
+    auth_trace::init(shared.clone());
     {
         let shared = shared.clone();
         std::thread::spawn(move || pump(receiver, shared));
@@ -62,7 +70,7 @@ fn main() {
 
     runtime.block_on(async {
         #[cfg(feature = "discord-text")]
-        discord_text::start_notification_poller(shared.clone());
+        discord_text::start_session(shared.clone(), &config.dir);
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
             Ok(listener) => listener,
             Err(error) => {

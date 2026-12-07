@@ -7,7 +7,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-use crate::discord_text::uuid;
+use crate::{auth_trace as trace, discord_text::uuid};
 
 const WAIT: Duration = Duration::from_secs(10 * 60);
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
@@ -59,9 +59,10 @@ impl Page {
     pub async fn serve(captcha: &Captcha) -> Result<Self, String> {
         let on_console = std::path::Path::new("/data").is_dir();
         let host = if on_console { "0.0.0.0" } else { "127.0.0.1" };
-        let listener = TcpListener::bind((host, 0))
-            .await
-            .map_err(|_| "Could not show the captcha".to_owned())?;
+        let listener = TcpListener::bind((host, 0)).await.map_err(|error| {
+            trace::log(&format!("captcha page bind on {host} FAILED: {error}"));
+            "Could not show the captcha".to_owned()
+        })?;
         let port = listener
             .local_addr()
             .map_err(|_| "Could not show the captcha".to_owned())?
@@ -73,6 +74,10 @@ impl Page {
             "127.0.0.1".to_owned()
         };
         let url = format!("http://{address}:{port}{path}");
+        trace::log(&format!(
+            "captcha page listening on {host}:{port} (phone opens {address}); sitekey {}",
+            captcha.sitekey
+        ));
         Ok(Self {
             html: page(captcha),
             url,
@@ -87,14 +92,15 @@ impl Page {
             loop {
                 tokio::select! {
                     connection = self.listener.accept(), if requests.len() < MAX_CONNECTIONS => {
-                        let (stream, _) = connection
+                        let (stream, peer) = connection
                             .map_err(|_| "The captcha page stopped listening".to_owned())?;
+                        trace::log(&format!("captcha page: connection from {peer}"));
                         requests.push(self.answer(stream));
                     }
                     Some(answer) = requests.next() => match answer {
                         Ok(Some(solution)) => return Ok(solution),
                         Ok(None) => {}
-                        Err(_) => {}
+                        Err(error) => trace::log(&format!("page request failed: {error}")),
                     },
                 }
             }
@@ -109,6 +115,20 @@ impl Page {
             .map_err(|_| "no request came".to_owned())??;
         let mut words = head.split(' ');
         let (method, path) = (words.next(), words.next());
+        trace::log(&format!(
+            "captcha page: {} {} ({} body bytes) agent {}",
+            method.unwrap_or("?"),
+            path.map(|p| if p.starts_with(self.path.as_str()) { p.replacen(self.path.as_str(), "/captcha/<id>", 1) } else { p.to_owned() }).unwrap_or_default(),
+            body.len(),
+            trace::short(header_value(&head, "user-agent").unwrap_or("?"), 120)
+        ));
+        let report = format!("{}/log", self.path);
+        if method == Some("POST") && path == Some(report.as_str()) {
+            let text = String::from_utf8_lossy(&body[..body.len().min(4096)]).into_owned();
+            trace::log(&format!("PHONE says: {}", trace::short(&text, 700)));
+            respond(&mut stream, "204 No Content", "text/plain", b"").await?;
+            return Ok(None);
+        }
         if path != Some(self.path.as_str()) {
             respond(&mut stream, "404 Not Found", "text/plain", b"").await?;
             return Ok(None);
@@ -174,14 +194,15 @@ impl TokenPage {
             loop {
                 tokio::select! {
                     connection = self.listener.accept(), if requests.len() < MAX_CONNECTIONS => {
-                        let (stream, _) = connection
+                        let (stream, peer) = connection
                             .map_err(|_| "The token page stopped listening".to_owned())?;
+                        trace::log(&format!("token page: connection from {peer}"));
                         requests.push(self.answer(stream));
                     }
                     Some(answer) = requests.next() => match answer {
                         Ok(Some(token)) => return Ok(token),
                         Ok(None) => {}
-                        Err(_) => {}
+                        Err(error) => trace::log(&format!("page request failed: {error}")),
                     },
                 }
             }
@@ -196,6 +217,13 @@ impl TokenPage {
             .map_err(|_| "no request came".to_owned())??;
         let mut words = head.split(' ');
         let (method, path) = (words.next(), words.next());
+        trace::log(&format!(
+            "token page: {} {} ({} body bytes) agent {}",
+            method.unwrap_or("?"),
+            if path == Some(self.path.as_str()) { "/token/<id>" } else { path.unwrap_or("") },
+            body.len(),
+            trace::short(header_value(&head, "user-agent").unwrap_or("?"), 120)
+        ));
         if path != Some(self.path.as_str()) {
             respond(&mut stream, "404 Not Found", "text/plain", b"").await?;
             return Ok(None);
@@ -257,6 +285,13 @@ fn token_error() -> String {
 
 fn token_received() -> String {
     "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"referrer\" content=\"no-referrer\"><title>Yapfast</title><p>Token received. Return to Yapfast while Discord checks it.</p></html>".to_owned()
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 fn local_ip() -> String {
@@ -354,11 +389,38 @@ fn page(captcha: &Captcha) -> String {
   const sitekey = {sitekey};
   const rqdata = {rqdata};
   const note = document.getElementById("note");
+  function report(text) {{
+    try {{ fetch(location.pathname + "/log", {{ method: "POST", body: String(text).slice(0, 3000) }}); }} catch (e) {{}}
+  }}
+  report("page opened: host=" + location.host + " secure=" + window.isSecureContext +
+         " agent=" + navigator.userAgent + " lang=" + navigator.language);
+  window.addEventListener("error", (event) => report("page error: " + event.message + " at " +
+         (event.filename || "") + ":" + (event.lineno || "")));
+  window.addEventListener("unhandledrejection", (event) => report("page rejection: " + event.reason));
+  setTimeout(() => {{ if (!window.hcaptcha) report("hcaptcha script NOT loaded after 15 s (blocked or offline?)"); }}, 15000);
+  function failed(code) {{
+    report("hcaptcha error: " + code);
+    note.textContent = "hCaptcha error: " + code;
+  }}
   function ready() {{
-    const id = hcaptcha.render("captcha", {{ sitekey, theme: "dark", callback: solved }});
-    if (rqdata) hcaptcha.setData(id, {{ rqdata }});
+    report("hcaptcha script loaded; rendering (rqdata " + (rqdata ? "yes" : "no") + ")");
+    try {{
+      const id = hcaptcha.render("captcha", {{
+        sitekey, theme: "dark", callback: solved,
+        "error-callback": failed,
+        "expired-callback": () => report("hcaptcha: answer expired before it was sent"),
+        "chalexpired-callback": () => report("hcaptcha: challenge expired"),
+        "open-callback": () => report("hcaptcha: challenge opened"),
+        "close-callback": () => report("hcaptcha: challenge closed without an answer"),
+      }});
+      if (rqdata) hcaptcha.setData(id, {{ rqdata }});
+      report("hcaptcha rendered (widget " + id + ")");
+    }} catch (error) {{
+      report("hcaptcha render threw: " + error);
+    }}
   }}
   async function solved(solution) {{
+    report("hcaptcha solved: answer " + solution.length + " chars");
     note.textContent = "Sending it to Yapfast...";
     try {{
       const answer = await fetch(location.pathname, {{ method: "POST", body: solution }});

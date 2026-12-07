@@ -52,7 +52,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new() -> Self {
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(16384);
         Self {
             inner: Mutex::new(Inner { state: Some(CallState::Idle), ..Inner::default() }),
             events,

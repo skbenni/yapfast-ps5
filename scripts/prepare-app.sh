@@ -157,7 +157,67 @@ if "*;" not in text:
     path.write_text(new_text)
 PY
 
-cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
+python3 - <<'PY'
+import pathlib
+
+# The UI draws a whole frame in memory; Canvas::present copies it into the
+# tiled VideoOut buffer in one pass.
+path = pathlib.Path("src/demo_renderer.hpp")
+text = path.read_text()
+if "present(" not in text:
+    old = "    void text(unsigned x, unsigned y, std::string_view value, unsigned scale, Color color) noexcept;\n"
+    if old not in text:
+        raise SystemExit("unexpected Canvas declaration; cannot add present()")
+    text = text.replace(old, old + "    void present(const std::uint32_t *linear) noexcept;\n", 1)
+    path.write_text(text)
+
+path = pathlib.Path("src/demo_renderer.cpp")
+text = path.read_text()
+if "Canvas::present" not in text:
+    old = "void read_asset_text(const char *path, std::span<char> destination,"
+    if old not in text:
+        raise SystemExit("unexpected renderer source; cannot add Canvas::present")
+    present = '''void Canvas::present(const std::uint32_t *linear) noexcept
+{
+    static std::uint32_t x_low[frame_width];
+    static std::size_t x_block[frame_width];
+    static std::uint32_t y_low[frame_height];
+    static std::size_t y_block[frame_height];
+    static bool ready = false;
+    if (!ready)
+    {
+        const std::uint32_t blocks_per_row = (frame_width + 127U) >> 7;
+        for (unsigned x = 0; x < frame_width; ++x)
+        {
+            x_low[x] = ((x << 2) & 0xcU) ^ ((x << 5) & 0x380U) ^ ((x << 4) & 0x400U) ^
+                       ((x << 6) & 0x800U) ^ ((x << 9) & 0xa000U);
+            x_block[x] = static_cast<std::size_t>(x >> 7) << 16;
+        }
+        for (unsigned y = 0; y < frame_height; ++y)
+        {
+            y_low[y] = ((y << 4) & 0x70U) ^ ((y << 5) & 0xf00U) ^ ((y << 9) & 0x1000U) ^
+                       ((y << 8) & 0x4000U);
+            y_block[y] = static_cast<std::size_t>((y >> 7) * blocks_per_row) << 16;
+        }
+        ready = true;
+    }
+    auto *bytes = reinterpret_cast<std::uint8_t *>(pixels_);
+    for (unsigned y = 0; y < frame_height; ++y)
+    {
+        const std::uint32_t *row = linear + static_cast<std::size_t>(y) * frame_width;
+        const std::uint32_t low = y_low[y];
+        std::uint8_t *base = bytes + y_block[y];
+        for (unsigned x = 0; x < frame_width; ++x)
+            *reinterpret_cast<std::uint32_t *>(base + x_block[x] + (low ^ x_low[x])) = row[x];
+    }
+}
+
+'''
+    text = text.replace(old, present + old, 1)
+    path.write_text(text)
+PY
+
+cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp "$root"/app/src/*.inc src/
 cp "$root"/app/sce_sys/param-games.json sce_sys/param.json
 mkdir -p assets
 
