@@ -315,6 +315,30 @@ async fn learn_fingerprint(client: &Client) {
     }
 }
 
+/// Starts a login. One still running from before (the app was closed or
+/// restarted in the middle of it) is cancelled first, so a new attempt is
+/// never refused because of a forgotten one.
+async fn claim_auth() -> Result<AuthGuard, String> {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        log_msg("auth: a login is still running; cancelling it for the new one");
+        let mut freed = false;
+        for _ in 0..80 {
+            AUTH_CANCELLED.store(true, Ordering::SeqCst);
+            auth_cancel_notify().notify_waiters();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !AUTH_BUSY.swap(true, Ordering::SeqCst) {
+                freed = true;
+                break;
+            }
+        }
+        if !freed {
+            return Err("Discord login is already running".into());
+        }
+    }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
+    Ok(AuthGuard)
+}
+
 struct AuthGuard;
 
 impl Drop for AuthGuard {
@@ -481,12 +505,7 @@ pub(crate) fn save_token(dir: &Path, token: &str) -> Result<(), String> {
 }
 
 pub async fn link(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
-    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        log_msg("auth: link already in progress, ignoring duplicate");
-        return Ok(());
-    }
-    AUTH_CANCELLED.store(false, Ordering::SeqCst);
-    let _guard = AuthGuard;
+    let _guard = claim_auth().await?;
     trace::begin("QR");
     let client = new_http_client().inspect_err(|error| trace::log(&format!("HTTPS client FAILED: {error}")))?;
     tokio::select! {
@@ -1023,11 +1042,7 @@ pub async fn link_password(
     login: String,
     password: String,
 ) -> Result<(), String> {
-    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("Discord login is already running".into());
-    }
-    AUTH_CANCELLED.store(false, Ordering::SeqCst);
-    let _guard = AuthGuard;
+    let _guard = claim_auth().await?;
     trace::begin("e-mail and password");
     let login = login.trim().to_owned();
     trace::log(&format!(
@@ -1257,22 +1272,14 @@ fn login_refusal(value: &Value, status: StatusCode) -> String {
 }
 
 pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Result<(), String> {
-    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("Discord login is already running".into());
-    }
-    AUTH_CANCELLED.store(false, Ordering::SeqCst);
-    let _guard = AuthGuard;
+    let _guard = claim_auth().await?;
     trace::begin("token (typed)");
     let token = clean_token(&input).inspect_err(|error| trace::log(error))?;
     complete_token_login(shared, dir, token).await
 }
 
 pub async fn link_token_page(shared: Arc<Shared>, dir: PathBuf) -> Result<(), String> {
-    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
-        return Err("Discord login is already running".into());
-    }
-    AUTH_CANCELLED.store(false, Ordering::SeqCst);
-    let _guard = AuthGuard;
+    let _guard = claim_auth().await?;
     trace::begin("token page");
     let page = TokenPage::serve().await.inspect_err(|error| trace::log(error))?;
     trace::log(&format!("token page at {}", page.url));
