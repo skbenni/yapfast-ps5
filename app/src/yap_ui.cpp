@@ -544,16 +544,6 @@ void icon_key(Surface &s, int x, int y, int size, Col color, Col bg)
     s.line(x + a * 0.66f, y + a * 0.5f, x + a * 0.66f, y + a * 0.64f, a * 0.12f, color);
 }
 
-void icon_eye(Surface &s, int x, int y, int size, Col color, Col bg)
-{
-    const float a = static_cast<float>(size);
-    s.push_clip({x, y + static_cast<int>(a * 0.2f), size, static_cast<int>(a * 0.6f)});
-    s.circle(x + a * 0.5f, y + a * 0.5f, a * 0.46f, color);
-    s.pop_clip();
-    s.circle(x + a * 0.5f, y + a * 0.5f, a * 0.2f, bg);
-    s.circle(x + a * 0.5f, y + a * 0.5f, a * 0.11f, color);
-}
-
 void icon_pin(Surface &s, int x, int y, int size, Col color)
 {
     const float a = static_cast<float>(size);
@@ -2270,7 +2260,7 @@ void draw_right(Surface &s, Client &c, const State &st)
         const bool real = st.voice_engine == "discord";
         const bool live = real && st.call_state == "connected";
         icon_signal(s, x + 34, y + 28, 20, live ? kGreen : kAmber);
-        s.text(x + 64, y + 24, live ? "In a voice call" : real ? "Connecting\xE2\x80\xA6" : "Preview call",
+        s.text(x + 64, y + 24, live ? "In a voice call" : real ? "Connecting\xE2\x80\xA6" : "In the channel",
                Font::BodyBold, live ? kGreen : kAmber);
         s.text(x + 34, y + 58, ellipsize(st.call_channel_name, Font::Body, kRightW - 80), Font::Body, kText);
         // Who Discord says is in the channel; who talks comes from the engine.
@@ -2936,26 +2926,14 @@ void draw_call(Surface &s, Client &c, const State &st)
         right -= tw + 28;
     }
     const bool live = connected && real_voice(st);
-    const std::string status = !real_voice(st) ? "Preview call"
+    const std::string status = !real_voice(st) ? "No audio yet"
                                : connected     ? "Voice connected"
                                                : "Connecting\xE2\x80\xA6";
     const int sw = measure(status, Font::BodyBold);
     s.text(right - sw, 36, status, Font::BodyBold, live ? kGreen : kAmber);
     icon_signal(s, right - sw - 40, 34, 26, live ? kGreen : kAmber);
 
-    int grid_top = 116;
-    if (!real_voice(st))
-    {
-        const std::string text = "Preview call: this build has no voice engine yet, so nobody hears you, "
-                                 "and nobody sees you join or gets a call.";
-        const int bw = std::min(kW - 160, measure(text, Font::Small) + 84);
-        const int bx = (kW - bw) / 2;
-        s.rrect(bx, 104, bw, 48, 24, kAmber, 34);
-        s.circle(bx + 32.0f, 128.0f, 12.0f, kAmber);
-        s.text_center(bx + 32, 117, "!", Font::Small, 0x2A1E00);
-        s.text(bx + 56, 116, text, Font::Small, kText);
-        grid_top = 176;
-    }
+    const int grid_top = 116;
 
     // The people.
     const int controls_y = kContentH - 150;
@@ -3371,14 +3349,13 @@ void draw_login(Surface &s, Client &, const State &st)
         const char *title;
         const char *sub;
     };
-    const Option options[4] = {
+    const Option options[3] = {
         {"Scan a QR code", "Open Discord on your phone and scan"},
         {"E-mail and password", "Type them here; captcha and 2FA work too"},
         {"Use a token", "Paste it on a page opened from your phone or PC"},
-        {"Explore a preview", "Sample conversations, nothing is sent anywhere"},
     };
-    int y = 410;
-    for (int i = 0; i < 4; ++i)
+    int y = 420;
+    for (int i = 0; i < 3; ++i)
     {
         const bool focus = g.login_choice == i && !g.login_flow;
         const int w = 720;
@@ -3392,14 +3369,12 @@ void draw_login(Surface &s, Client &, const State &st)
             icon_qr(s, x + 37, y + 28, 34, ink);
         else if (i == 1)
             icon_mail(s, x + 36, y + 27, 36, ink);
-        else if (i == 2)
-            icon_key(s, x + 35, y + 26, 38, ink, focus ? kAccent : kBg4);
         else
-            icon_eye(s, x + 35, y + 26, 38, ink, focus ? kAccent : kBg4);
+            icon_key(s, x + 35, y + 26, 38, ink, focus ? kAccent : kBg4);
         s.text(x + 104, y + 18, options[i].title, Font::Title, kText);
         s.text(x + 104, y + 54, options[i].sub, Font::Small, kMuted);
         icon_chevron(s, x + w - 32.0f, y + 45.0f, 14.0f, false, focus ? kText : kFaint);
-        y += 102;
+        y += 112;
     }
     // Warning
     s.rrect(x, y + 14, 720, 92, 16, kAmber, 26);
@@ -3620,9 +3595,9 @@ void handle_login(Client &c, const PadState &pad, const State &st)
         return;
     }
     if (pad.up)
-        g.login_choice = (g.login_choice + 3) % 4;
+        g.login_choice = (g.login_choice + 2) % 3;
     if (pad.down)
-        g.login_choice = (g.login_choice + 1) % 4;
+        g.login_choice = (g.login_choice + 1) % 3;
     if (pad.cross)
     {
         g.login_password = false;
@@ -3635,18 +3610,10 @@ void handle_login(Client &c, const PadState &pad, const State &st)
         {
             open_keyboard(KeyMode::Email);
         }
-        else if (g.login_choice == 2)
+        else
         {
             g.login_flow = true;
             c.link_discord_token_page();
-        }
-        else
-        {
-            g.demo = true;
-            fill_demo(c.mutable_state(), g.unix_now);
-            g.zone = Zone::Main;
-            select_guild(c, c.state(), 0);
-            open_channel(c, "2001", false);
         }
     }
 }
