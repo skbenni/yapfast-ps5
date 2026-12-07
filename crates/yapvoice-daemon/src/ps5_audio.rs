@@ -24,6 +24,8 @@ unsafe extern "C" {
     fn kernel_set_ucred_authid(pid: c_int, authid: u64) -> i32;
     fn kernel_get_ucred_caps(pid: c_int, caps: *mut u8) -> i32;
     fn kernel_set_ucred_caps(pid: c_int, caps: *const u8) -> i32;
+    fn kernel_get_ucred_attrs(pid: c_int, attrs: *mut u8) -> i32;
+    fn kernel_set_ucred_attrs(pid: c_int, attrs: *const u8) -> i32;
 }
 
 /// Process identities a microphone may be opened as: this process's own,
@@ -47,6 +49,13 @@ pub fn with_mic_identity(mut try_open: impl FnMut() -> i32) -> Result<(&'static 
     let full = [0xffu8; 16];
     let result = unsafe { kernel_set_ucred_caps(pid, full.as_ptr()) };
     log_msg(&format!("mic: full caps -> {result}"));
+    // Some permission bits live in the credential's attributes; open them too.
+    let mut attrs = [0u8; 32];
+    unsafe { kernel_get_ucred_attrs(pid, attrs.as_mut_ptr()) };
+    log_msg(&format!("mic: attrs {attrs:02x?}"));
+    let full_attrs = [0xffu8; 32];
+    let attrs_result = unsafe { kernel_set_ucred_attrs(pid, full_attrs.as_ptr()) };
+    log_msg(&format!("mic: full attrs -> {attrs_result}"));
     let mut last = 0;
     for (authid, name) in AUTHIDS {
         let authid = if authid == 0 { own } else { authid };
@@ -129,6 +138,34 @@ type InInput = unsafe extern "C" fn(i32, *mut c_void) -> c_int;
 type InClose = unsafe extern "C" fn(i32) -> c_int;
 type UserInit = unsafe extern "C" fn(*const c_void) -> c_int;
 type UserGet = unsafe extern "C" fn(*mut i32) -> c_int;
+// sceUserServiceGetLoginUserIdList fills a struct of 4 user ids.
+type UserList = unsafe extern "C" fn(*mut [i32; 4]) -> c_int;
+
+/// Every user the console lists as logged in, for ports that want a real one.
+pub fn login_users() -> Vec<i32> {
+    let Ok(library) = Library::open("libSceUserService.sprx") else {
+        return Vec::new();
+    };
+    unsafe {
+        if let Ok(init) = library.get::<UserInit>("sceUserServiceInitialize") {
+            let _ = init(std::ptr::null());
+        }
+        for name in ["sceUserServiceGetLoginUserIdList", "sceUserServiceGetRegisteredUserIdList"] {
+            if let Ok(list) = library.get::<UserList>(name) {
+                let mut ids = [-1i32; 4];
+                let result = list(&mut ids);
+                log_msg(&format!("audio probe: {name} -> 0x{result:08x}, ids {ids:08x?}"));
+                if result == 0 {
+                    let found: Vec<i32> = ids.into_iter().filter(|&id| id > 0).collect();
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
 
 /// The signed-in user in front of the console, for ports that belong to one.
 pub fn foreground_user() -> Result<i32, String> {
@@ -272,13 +309,81 @@ fn probe_input(user: i32) {
         log_msg(&format!("audio probe: sceAudioInInit -> 0x{result:08x}"));
     }
     notify("Yapfast voice", "Audio test: talk into your microphone now");
-    let opened = with_mic_identity(|| unsafe { open(user, 0, 0, 256, 16_000, FORMAT_S16_MONO) });
-    if let Ok((name, handle)) = opened {
-        log_msg(&format!("audio probe: microphone opens as {name}"));
-        unsafe { close(handle) };
+    // The valid HqOpen parameters (grain 128, 48 kHz, format 2), tried under
+    // each kernel identity with full capabilities and attributes.
+    if let Ok(hq_open) = unsafe { library.get::<InOpen>("sceAudioInHqOpen") } {
+        let opened = with_mic_identity(|| unsafe { hq_open(user, 0, 0, 128, 48_000, 2) });
+        match opened {
+            Ok((name, handle)) => {
+                log_msg(&format!("audio probe: microphone OPENED as {name}!"));
+                notify("Yapfast voice", "Microphone open! Say something.");
+                let mut buffer = vec![0i16; 128];
+                let (mut peak, mut count) = (0i32, 0usize);
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(3) {
+                    if unsafe { input(handle, buffer.as_mut_ptr().cast()) } >= 0 {
+                        for &sample in &buffer {
+                            peak = peak.max(i32::from(sample).abs());
+                            count += 1;
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                unsafe { close(handle) };
+                log_msg(&format!("audio probe: captured {count} samples, peak {peak}"));
+            }
+            Err(code) => log_msg(&format!("audio probe: no identity opened the microphone (last 0x{code:08x})")),
+        }
     }
+
+    // The logged-in users the console reports, which may differ from the
+    // initial/foreground one a background process sees.
+    let logins = login_users();
+    log_msg(&format!("audio probe: login users {logins:08x?}"));
+
+    // sceAudioInHqOpen reaches the microphone from a background process where
+    // the plain open is refused (0x809b0081). It demands a 128-sample grain at
+    // 48 kHz; its format is the plain open's. Reverse-engineered by the
+    // AnyPS5 / SharpProspero / KytyPS5 projects.
+    if let Ok(hq_open) = unsafe { library.get::<InOpen>("sceAudioInHqOpen") } {
+        for &owner in logins.iter().chain(&[user, SYSTEM_USER]) {
+            for format in [FORMAT_S16_MONO, 2] {
+                let handle = unsafe { hq_open(owner, 0, 0, 128, 48_000, format) };
+                log_msg(&format!(
+                    "audio probe: sceAudioInHqOpen user 0x{owner:x} grain 128 48000 Hz format {format} -> 0x{handle:08x}"
+                ));
+                if handle < 0 {
+                    continue;
+                }
+                log_msg("audio probe: sceAudioInHqOpen OPENED the microphone!");
+                notify("Yapfast voice", "Microphone open! Say something.");
+                let mut buffer = vec![0i16; 128];
+                let (mut peak, mut rms_sum, mut count, mut failures) = (0i32, 0f64, 0usize, 0);
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(3) {
+                    if unsafe { input(handle, buffer.as_mut_ptr().cast()) } < 0 {
+                        failures += 1;
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    for &sample in &buffer {
+                        peak = peak.max(i32::from(sample).abs());
+                        rms_sum += f64::from(sample) * f64::from(sample);
+                        count += 1;
+                    }
+                }
+                unsafe { close(handle) };
+                let rms = if count > 0 { (rms_sum / count as f64).sqrt() } else { 0.0 };
+                log_msg(&format!(
+                    "audio probe: sceAudioInHqOpen captured {count} samples, peak {peak}, rms {rms:.0}, {failures} failed reads"
+                ));
+            }
+        }
+    }
+
     let mut tries = Vec::new();
-    for owner in [user, SYSTEM_USER, 0] {
+    for owner in logins.iter().copied().chain([user, SYSTEM_USER, 0]) {
         for kind in [0u32, 1, 2, 3, 4] {
             for (rate, grain) in [(16_000u32, 256u32), (48_000, 256), (48_000, 960)] {
                 tries.push((owner, kind, rate, grain));
