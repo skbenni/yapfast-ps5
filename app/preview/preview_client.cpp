@@ -18,6 +18,8 @@ void Client::set_volume(unsigned long long, int) { queue("volume"); }
 void Client::link_discord() { queue("auth_start"); }
 void Client::link_discord_token(const std::string &) { queue("auth_token"); }
 void Client::link_discord_token_page() { queue("auth_token_page"); }
+void Client::link_discord_password(const std::string &, const std::string &) { queue("auth_password"); }
+void Client::send_discord_mfa(const std::string &) { queue("auth_mfa"); }
 void Client::cancel_discord_link() { queue("auth_cancel"); }
 void Client::logout() { queue("logout"); }
 void Client::request_guilds() { queue("guilds"); }

@@ -166,6 +166,7 @@ struct State
     bool muted = false;
     bool deafened = false;
     std::vector<Participant> participants;
+    std::string voice_engine; // "discord" when calls carry sound; "mock" while they are only simulated
 
     std::string last_error;
     std::vector<Guild> guilds;
@@ -216,6 +217,8 @@ class Client
     void link_discord();
     void link_discord_token(const std::string &token);
     void link_discord_token_page();
+    void link_discord_password(const std::string &login, const std::string &password);
+    void send_discord_mfa(const std::string &code);
     void cancel_discord_link();
     void logout();
 
