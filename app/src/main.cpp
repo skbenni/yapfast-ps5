@@ -6,6 +6,7 @@
 
 #include "yap_gfx.hpp"
 #include "yap_ipc.hpp"
+#include "yap_mic.hpp"
 #include "yap_pad.hpp"
 #include "yap_ui.hpp"
 
@@ -24,6 +25,23 @@ yap::Client *g_client = nullptr;
 yap::gfx::Surface *g_surface = nullptr;
 yap::Pad g_pad;
 unsigned long long g_frames = 0;
+unsigned long long g_mic_checked = 0;
+
+// Looks for a microphone now and then, so plugging a headset in or out shows.
+void check_mic(unsigned long long now)
+{
+    yap::State &st = g_client->mutable_state();
+    const unsigned long long every = st.mic == 1 ? 15000 : 4000;
+    if (g_mic_checked != 0 && now - g_mic_checked < every)
+        return;
+    g_mic_checked = now;
+    unsigned code = 0;
+    const yap::MicStatus status = yap::mic_check(code);
+    const int mic = status == yap::MicStatus::Ready ? 1 : 2;
+    if (mic != st.mic)
+        yap_app_log_line("mic: %s (0x%08x)", mic == 1 ? "ready" : "none found", code);
+    st.mic = mic;
+}
 
 unsigned long long now_ms()
 {
@@ -59,6 +77,7 @@ void draw_scene(ps5::demo::Canvas &canvas) noexcept
     }
     const unsigned long long started = now_ms();
     g_client->poll();
+    check_mic(started);
     const yap::PadState pad = g_pad.poll();
     yap::ui::frame(*g_client, pad, *g_surface, now_ms(), static_cast<long long>(std::time(nullptr)));
     canvas.present(g_surface->pixels());

@@ -167,6 +167,7 @@ struct State
     bool deafened = false;
     std::vector<Participant> participants;
     std::string voice_engine; // "discord" when calls carry sound; "mock" while they are only simulated
+    int mic = 0;              // 0 not checked yet, 1 ready, 2 none found
 
     std::string last_error;
     std::vector<Guild> guilds;
