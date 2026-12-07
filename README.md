@@ -129,13 +129,22 @@ cargo run -p yapvoice-daemon            # mock backend, ./yapfast-data
    needed.
 4. Start the app. It connects to `127.0.0.1:17777` when the daemon is running;
    otherwise it opens with the daemon offline.
-5. In the server rail, choose **DISCORD LOGIN** and select QR or token. QR is
-   recommended: scan with the Discord mobile app, then select a server and text
-   channel. Token login shows a QR code and its local URL for a browser form;
-   Discord checks the submitted token before it is saved. A copied token can sign
-   the other app or browser session out. The daemon keeps the linked session in
-   `/data/yapfast/discord-token` with owner-only access. If a captcha invalidates
-   a QR ticket, it automatically shows a fresh QR while retaining device cookies.
+5. On the login screen, choose a way in:
+   - **QR code**: scan with the Discord mobile app. If Discord asks for a
+     captcha, it opens on the phone through a second QR code. Discord often
+     invalidates the QR ticket while the captcha is solved (code 20042); the
+     daemon then shows a fresh QR, but if that keeps happening, use e-mail.
+   - **E-mail and password**: typed on the console's keyboard. A captcha opens
+     on the phone and simply repeats the request with the answer, so nothing
+     runs out. Accounts with two-factor login then ask for the authenticator
+     code or a backup code. The password is never logged or saved. From a new
+     location Discord may first e-mail you to approve the login.
+   - **Token**: a QR opens a local page for pasting a token; Discord checks it
+     before it is saved. A copied token can sign the other session out.
+
+   Every login request carries the device fingerprint and cookies the web
+   client uses, which makes captchas rarer. The daemon keeps the linked session
+   in `/data/yapfast/discord-token` with owner-only access.
 
 The CI package uses the Games category. The app does not upload or start the
 daemon itself. The Media-category metadata remains in
@@ -158,14 +167,22 @@ or profile panel on the right. The footer always shows what the buttons do.
 | Options | Write a message in the open channel |
 | L1 / R1 | Previous / next server (Home first) |
 | L2 / R2 | Previous / next channel or DM |
-| Triangle | Voice panel: join, mute, deafen, disconnect, join by ID |
+| Triangle | In a DM: start a call. In a call: back to the call screen; Triangle there leaves. Elsewhere: voice panel (last channel, join by ID) |
 | Square | Mute / unmute while in a call |
 | Right stick | Scroll the conversation; scrolling up loads older messages |
 | R3 | Show / hide the right panel |
 | Touchpad | Settings: status, panel, logout |
 
-- Without a saved Discord login, the app opens on the login screen: QR code
-  (recommended), token page, or a preview with sample data.
+- Without a saved Discord login, the app opens on the login screen: QR code,
+  e-mail and password, token page, or a preview with sample data.
+- Cross on a voice channel joins it, and Triangle in a DM calls it; both open
+  the full-screen call: a tile per person with a ring while they talk, a LIVE
+  badge on anyone streaming, and buttons for mute, deafen, screen share and
+  leave. Circle goes back to the chats while the call goes on (it shows in the
+  channel list); Triangle opens the call again, and Triangle in it leaves.
+- Until the real voice engine is linked (see below), calls are a preview: the
+  call screen says so, nobody hears you, and nobody sees you join or gets a
+  call. Watching streams and sharing the PS5's screen need that engine too.
 - With the gateway connected, messages, edits, reactions, typing, presences and
   voice members arrive live ("Live" chip in the header); otherwise the app falls
   back to polling. DMs and mentions show as an in-app toast while the app is
