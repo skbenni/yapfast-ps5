@@ -41,7 +41,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static COMMANDS: Mutex<Option<mpsc::UnboundedSender<(u64, Value)>>> = Mutex::new(None);
 
-type Socket =
+/// Where the voice engine hears about its own voice state and voice server.
+static VOICE_TAP: Mutex<Option<mpsc::UnboundedSender<(String, Value)>>> = Mutex::new(None);
+
+pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 enum Ended {
@@ -84,6 +87,26 @@ pub fn send(op: u64, data: Value) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .is_some_and(|commands| commands.send((op, data)).is_ok())
+}
+
+/// Sends VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE to the voice engine,
+/// or stops with None.
+pub fn tap_voice(sender: Option<mpsc::UnboundedSender<(String, Value)>>) {
+    *VOICE_TAP.lock().unwrap_or_else(|p| p.into_inner()) = sender;
+}
+
+/// This account's id, once READY named it.
+pub fn my_id() -> Option<String> {
+    store().me.as_ref().map(|me| me.id.clone())
+}
+
+/// The name Discord shows for a user this session has seen.
+pub fn user_name(id: &str) -> Option<String> {
+    let store = store();
+    if let Some(me) = store.me.as_ref().filter(|me| me.id == id) {
+        return Some(me.display().to_owned());
+    }
+    store.users.get(id).map(|user| user.display().to_owned())
 }
 
 pub fn ready() -> bool {
@@ -146,7 +169,7 @@ async fn run(shared: Arc<Shared>, dir: PathBuf, generation: u64) {
     }
 }
 
-async fn open(url: &str) -> Result<Socket, String> {
+pub(crate) async fn open(url: &str) -> Result<Socket, String> {
     let mut request = url
         .into_client_request()
         .map_err(|_| "bad gateway address".to_owned())?;
@@ -538,6 +561,11 @@ fn notify_message(shared: &Shared, data: &Value, channel: &str) {
 }
 
 fn dispatch(shared: &Arc<Shared>, kind: &str, data: &mut Value) {
+    if kind == "VOICE_SERVER_UPDATE" || kind == "VOICE_STATE_UPDATE" {
+        if let Some(tap) = VOICE_TAP.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            let _ = tap.send((kind.to_owned(), data.clone()));
+        }
+    }
     match kind {
         "READY" => {
             let (me, guilds, dms, friends, focus) = {

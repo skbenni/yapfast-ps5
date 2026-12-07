@@ -1812,6 +1812,14 @@ pub async fn react(
     Ok(())
 }
 
+/// Rings everyone in a DM or group DM call who isn't in it yet.
+pub async fn ring(dir: &Path, channel: &str) -> Result<(), String> {
+    let token = discord_token(dir)?;
+    let body = serde_json::json!({ "recipients": null });
+    request(Method::POST, &format!("/channels/{channel}/call/ring"), &token, Some(body)).await?;
+    Ok(())
+}
+
 pub async fn typing(dir: &Path, channel: &str) -> Result<(), String> {
     let token = discord_token(dir)?;
     request(Method::POST, &format!("/channels/{channel}/typing"), &token, None).await?;

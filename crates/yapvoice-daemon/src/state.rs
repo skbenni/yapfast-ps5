@@ -68,11 +68,7 @@ impl Shared {
         let mut lines = vec![state_line(&inner)];
         push_participant_lines(&inner, &mut lines);
         // Which voice engine runs: the app says so while it is only the mock.
-        let engine = if std::env::var("YAPVOICE_BACKEND").as_deref() == Ok("discord") {
-            "discord"
-        } else {
-            "mock"
-        };
+        let engine = crate::voice::engine();
         lines.push(Line::event("voice_engine", &[engine.to_owned()]));
         lines
     }
