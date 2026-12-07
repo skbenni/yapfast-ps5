@@ -69,19 +69,70 @@ fn main() {
     };
 
     runtime.block_on(async {
-        #[cfg(feature = "discord-text")]
-        discord_text::start_session(shared.clone(), &config.dir);
-        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                log_msg(&format!("bind 127.0.0.1:{} failed: {error}", config.port));
-                notify("Yapfast voice", "port busy");
-                return;
-            }
+        let Some(listener) = bind_or_take_over(&config).await else {
+            notify("Yapfast voice", "port busy: restart the console to update the daemon");
+            return;
         };
         log_msg(&format!("listening on 127.0.0.1:{}", config.port));
+        #[cfg(feature = "discord-text")]
+        discord_text::start_session(shared.clone(), &config.dir);
         server.serve(listener).await;
     });
+}
+
+/// Binds the IPC port. When an older daemon holds it, asks that one to
+/// quit (daemons from this version on understand `quit`) and tries again,
+/// so loading a new ELF updates a running daemon.
+async fn bind_or_take_over(config: &Config) -> Option<tokio::net::TcpListener> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for attempt in 0..6 {
+        match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
+            Ok(listener) => return Some(listener),
+            Err(error) => log_msg(&format!(
+                "bind 127.0.0.1:{} failed (attempt {}): {error}",
+                config.port,
+                attempt + 1
+            )),
+        }
+        if attempt == 0 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", config.port)).await {
+                Ok(stream) => {
+                    let (reader, mut writer) = stream.into_split();
+                    let hello = format!(
+                        "C 1 hello {} {} updater
+C 2 quit
+",
+                        yapvoice_proto::PROTOCOL_VERSION,
+                        config.token
+                    );
+                    let _ = writer.write_all(hello.as_bytes()).await;
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    let answer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        let mut seen = Vec::new();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let done = line.starts_with("S 2 ") || line.starts_with("S 1 err");
+                            seen.push(line);
+                            if done {
+                                break;
+                            }
+                        }
+                        seen
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let verdict = answer
+                        .iter()
+                        .find(|line| line.starts_with("S 2 ") || line.starts_with("S 1 err"))
+                        .cloned()
+                        .unwrap_or_else(|| "no answer".into());
+                    log_msg(&format!("asked the running daemon to quit: {verdict}"));
+                }
+                Err(error) => log_msg(&format!("could not reach the running daemon: {error}")),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+    None
 }
 
 fn pump(receiver: mpsc::Receiver<VoiceEvent>, shared: std::sync::Arc<Shared>) {

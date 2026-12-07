@@ -60,10 +60,145 @@ pub struct Channel {
     pub overwrites: Vec<Overwrite>,
 }
 
+/// A mute: whether it is set, and when it ends in Unix milliseconds (none:
+/// until unmuted).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mute {
+    pub muted: bool,
+    pub until: Option<u64>,
+}
+
+impl Mute {
+    fn read(value: &Value) -> Self {
+        let muted = value["muted"].as_bool().unwrap_or(false);
+        Self {
+            muted,
+            until: value["mute_config"]["end_time"]
+                .as_str()
+                .and_then(iso_ms)
+                .filter(|_| muted),
+        }
+    }
+
+    pub fn active(&self, now: u64) -> bool {
+        self.muted && self.until.is_none_or(|until| until > now)
+    }
+}
+
+/// Which messages notify, Discord's `message_notifications`.
+pub const LEVEL_ALL: u8 = 0;
+pub const LEVEL_MENTIONS: u8 = 1;
+pub const LEVEL_NOTHING: u8 = 2;
+
+/// A level, or none for Discord's 3: "as the server (or category) says".
+fn level(value: &Value) -> Option<u8> {
+    match value.as_u64()? {
+        0 => Some(LEVEL_ALL),
+        1 => Some(LEVEL_MENTIONS),
+        2 => Some(LEVEL_NOTHING),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Override {
+    pub mute: Mute,
+    pub level: Option<u8>,
+}
+
+/// This account's notification settings for one server, or for its DMs:
+/// what Discord's apps follow when they decide to notify.
+#[derive(Debug, Clone, Default)]
+pub struct NotifySettings {
+    pub mute: Mute,
+    pub level: Option<u8>,
+    pub suppress_everyone: bool,
+    pub suppress_roles: bool,
+    pub overrides: HashMap<String, Override>,
+}
+
+impl NotifySettings {
+    pub fn read(value: &Value) -> Self {
+        Self {
+            mute: Mute::read(value),
+            level: level(&value["message_notifications"]),
+            suppress_everyone: value["suppress_everyone"].as_bool().unwrap_or(false),
+            suppress_roles: value["suppress_roles"].as_bool().unwrap_or(false),
+            overrides: value["channel_overrides"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|channel| {
+                    Some((
+                        channel["channel_id"].as_str()?.to_owned(),
+                        Override {
+                            mute: Mute::read(channel),
+                            level: level(&channel["message_notifications"]),
+                        },
+                    ))
+                })
+                .collect(),
+        }
+    }
+
+    fn channel_muted(&self, channel: &str, now: u64) -> bool {
+        self.overrides.get(channel).is_some_and(|o| o.mute.active(now))
+    }
+}
+
+/// Unix milliseconds of an ISO 8601 time such as Discord writes.
+pub fn iso_ms(text: &str) -> Option<u64> {
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    let rest = text.get(19..)?;
+    let (millis, zone) = match rest.strip_prefix('.') {
+        Some(rest) => {
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            let millis = format!("{:0<3}", &rest[..digits.min(3)]);
+            (millis.parse::<i64>().ok()?, &rest[digits..])
+        }
+        None => (0, rest),
+    };
+    let offset = match zone {
+        "" | "Z" => 0,
+        zone => {
+            let sign = if zone.starts_with('-') { -1 } else { 1 };
+            let hours: i64 = zone.get(1..3)?.parse().ok()?;
+            let minutes: i64 = zone.get(4..6)?.parse().ok()?;
+            sign * (hours * 60 + minutes) * 60
+        }
+    };
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    u64::try_from(seconds * 1000 + millis).ok()
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Messages people write, as opposed to joins, pins and other notices:
+/// only these notify.
+pub fn written(kind: i64) -> bool {
+    matches!(kind, 0 | 19 | 20 | 23)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Guild {
     pub id: String,
     pub name: String,
+    /// The server's own default level, for members who chose none.
+    pub default_level: u8,
     pub icon: String,
     pub owner: String,
     pub roles: HashMap<String, u64>,
@@ -80,6 +215,8 @@ pub struct Private {
     pub name: String,
     pub recipients: Vec<String>,
     pub last_message: u64,
+    /// A message request or spam: Discord's apps don't notify of these.
+    pub request: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,6 +252,8 @@ pub struct Store {
     pub presences: HashMap<String, String>,
     pub relationships: Vec<Relationship>,
     pub voice: HashMap<String, Vec<VoiceState>>,
+    /// Notification settings by server id, "" for DMs.
+    pub notify: HashMap<String, NotifySettings>,
     /// The server and channel the app shows.
     pub focus: (String, String),
     /// The open channel's messages, oldest first, as Discord sent them.
@@ -190,7 +329,11 @@ pub fn guild_from(value: &Value) -> Option<Guild> {
             .to_owned()
     };
     let id = value["id"].as_str()?.to_owned();
+    let default_level = level(&properties["default_message_notifications"])
+        .or_else(|| level(&value["default_message_notifications"]))
+        .unwrap_or(LEVEL_MENTIONS);
     let mut guild = Guild {
+        default_level,
         name: field("name"),
         icon: field("icon"),
         owner: field("owner_id"),
@@ -239,6 +382,7 @@ pub fn private_from(value: &Value) -> Option<Private> {
         name: value["name"].as_str().unwrap_or_default().to_owned(),
         recipients,
         last_message: snowflake(&value["last_message_id"]),
+        request: value["is_message_request"] == true || value["is_spam"] == true,
     })
 }
 
@@ -301,6 +445,9 @@ impl Store {
         }
         for relationship in ready["relationships"].as_array().into_iter().flatten() {
             self.relationship(relationship);
+        }
+        for settings in entries(&ready["user_guild_settings"]) {
+            self.guild_settings(settings);
         }
         self.voice_states(&ready["guilds"]);
         self.ready = true;
@@ -415,6 +562,100 @@ impl Store {
         self.relationships.retain(|known| known.user != user);
         if let Some(kind) = value["type"].as_i64() {
             self.relationships.push(Relationship { user, kind });
+        }
+    }
+
+    /// One server's notification settings, from READY or
+    /// USER_GUILD_SETTINGS_UPDATE.
+    pub fn guild_settings(&mut self, value: &Value) {
+        let key = value["guild_id"].as_str().unwrap_or_default().to_owned();
+        self.notify.insert(key, NotifySettings::read(value));
+    }
+
+    /// Whether a server message calls on this account: by name, or through
+    /// @everyone, @here or one of its roles unless it turned those off for
+    /// the server.
+    pub fn mentions_me(&self, message: &Value) -> bool {
+        let me = self.me_id();
+        if me.is_empty() || message["author"]["id"].as_str() == Some(me) {
+            return false;
+        }
+        let named = message["mentions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|user| user["id"].as_str() == Some(me));
+        if named {
+            return true;
+        }
+        let guild_id = message["guild_id"].as_str().unwrap_or_default();
+        let settings = self.notify.get(guild_id);
+        let everyone = message["mention_everyone"].as_bool().unwrap_or(false)
+            && !settings.is_some_and(|s| s.suppress_everyone);
+        let role = !settings.is_some_and(|s| s.suppress_roles)
+            && self.guild(guild_id).is_some_and(|guild| {
+                message["mention_roles"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|role| guild.my_roles.iter().any(|mine| mine == role))
+            });
+        everyone || role
+    }
+
+    /// Whether a new message should notify, as Discord's apps decide: a DM
+    /// unless muted, a request or from someone blocked; in a server the
+    /// channel's level, else its category's, else this account's for the
+    /// server, else the server's default. Mutes leave only mentions.
+    pub fn notifies(&self, message: &Value, now: u64) -> bool {
+        let me = self.me_id();
+        let author = message["author"]["id"].as_str().unwrap_or_default();
+        if author.is_empty() || author == me || !written(message["type"].as_i64().unwrap_or(0)) {
+            return false;
+        }
+        if self.relationships.iter().any(|r| r.user == author && r.kind == 2) {
+            return false;
+        }
+        let Some(channel) = message["channel_id"].as_str() else {
+            return false;
+        };
+        let Some(guild_id) = message["guild_id"].as_str() else {
+            if self.private.iter().any(|p| p.id == channel && p.request) {
+                return false;
+            }
+            return !self
+                .notify
+                .get("")
+                .is_some_and(|settings| settings.channel_muted(channel, now));
+        };
+        let guild = self.guild(guild_id);
+        let category = guild
+            .and_then(|guild| guild.channels.iter().find(|c| c.id == channel))
+            .map(|c| c.parent.as_str())
+            .filter(|parent| !parent.is_empty());
+        let default = guild.map_or(LEVEL_MENTIONS, |guild| guild.default_level);
+        let settings = self.notify.get(guild_id);
+        let level = settings
+            .and_then(|s| {
+                [Some(channel), category]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|place| s.overrides.get(place)?.level)
+                    .or(s.level)
+            })
+            .unwrap_or(default);
+        let muted = settings.is_some_and(|s| {
+            s.mute.active(now)
+                || [Some(channel), category]
+                    .into_iter()
+                    .flatten()
+                    .any(|place| s.channel_muted(place, now))
+        });
+        match level {
+            LEVEL_NOTHING => false,
+            LEVEL_ALL if !muted => true,
+            _ => self.mentions_me(message),
         }
     }
 
@@ -965,12 +1206,17 @@ pub fn message_fields(message: &Value, me: &str, store: Option<&Store>) -> Optio
             content.push_str(&format!("[Sticker: {name}]"));
         }
     }
-    let mentions_me = message["mention_everyone"].as_bool().unwrap_or(false)
-        || message["mentions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|user| user["id"].as_str() == Some(me));
+    let mentions_me = match store {
+        Some(store) if !message["guild_id"].is_null() => store.mentions_me(message),
+        _ => {
+            message["mention_everyone"].as_bool().unwrap_or(false)
+                || message["mentions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|user| user["id"].as_str() == Some(me))
+        }
+    };
     let mut flags = String::new();
     if !message["edited_timestamp"].is_null() {
         flags.push('e');
@@ -1150,6 +1396,65 @@ mod tests {
         assert_eq!(fields[8], "earlier");
         assert_eq!(fields[9], "clip.mp4");
         assert_eq!(fields[10], "3\t1\t\u{1F44D}");
+    }
+
+    fn settings_ready() -> Store {
+        let mut ready = ready();
+        ready["user_guild_settings"] = json!({"entries": [
+            {"guild_id": "10", "message_notifications": 3, "muted": false, "suppress_everyone": true,
+             "channel_overrides": [{"channel_id": "104", "message_notifications": 0, "muted": false},
+                                   {"channel_id": "103", "message_notifications": 2, "muted": false}]},
+            {"guild_id": null, "channel_overrides": [{"channel_id": "201", "muted": true, "mute_config": null}]}
+        ]});
+        ready["guilds"][0]["properties"]["default_message_notifications"] = json!(1);
+        let mut store = Store::default();
+        store.load_ready(&ready);
+        store.guilds[0].my_roles = vec!["20".into()];
+        store
+    }
+
+    fn message(channel: &str, guild: Option<&str>, extra: Value) -> Value {
+        let mut message = json!({"id": "9", "type": 0, "channel_id": channel, "author": {"id": "3"}, "content": "hi"});
+        if let Some(guild) = guild {
+            message["guild_id"] = json!(guild);
+        }
+        for (key, value) in extra.as_object().unwrap() {
+            message[key] = value.clone();
+        }
+        message
+    }
+
+    #[test]
+    fn notifies_as_discords_settings_say() {
+        let store = settings_ready();
+        let now = now_ms();
+        // Server default: mentions only.
+        assert!(!store.notifies(&message("101", Some("10"), json!({})), now));
+        assert!(store.notifies(&message("101", Some("10"), json!({"mentions": [{"id": "1"}]})), now));
+        // @everyone suppressed for this server; role mentions are not.
+        assert!(!store.notifies(&message("101", Some("10"), json!({"mention_everyone": true})), now));
+        assert!(store.notifies(&message("101", Some("10"), json!({"mention_roles": ["20"]})), now));
+        // A channel set to all messages, another set to nothing.
+        assert!(store.notifies(&message("104", Some("10"), json!({})), now));
+        assert!(!store.notifies(&message("103", Some("10"), json!({"mentions": [{"id": "1"}]})), now));
+        // DMs notify unless muted; own messages and notices never.
+        assert!(store.notifies(&message("200", None, json!({})), now));
+        assert!(!store.notifies(&message("201", None, json!({})), now));
+        assert!(!store.notifies(&message("200", None, json!({"author": {"id": "1"}})), now));
+        assert!(!store.notifies(&message("200", None, json!({"type": 7})), now));
+    }
+
+    #[test]
+    fn mutes_leave_only_mentions_until_they_end() {
+        let mut store = settings_ready();
+        let now = now_ms();
+        store.notify.get_mut("10").unwrap().mute = Mute { muted: true, until: None };
+        assert!(!store.notifies(&message("104", Some("10"), json!({})), now));
+        assert!(store.notifies(&message("104", Some("10"), json!({"mentions": [{"id": "1"}]})), now));
+        store.notify.get_mut("10").unwrap().mute = Mute { muted: true, until: Some(now - 1000) };
+        assert!(store.notifies(&message("104", Some("10"), json!({})), now));
+        assert_eq!(iso_ms("2030-01-01T00:00:00.000Z"), Some(1_893_456_000_000));
+        assert_eq!(iso_ms("2030-01-01T01:00:00+01:00"), Some(1_893_456_000_000));
     }
 
     #[test]
