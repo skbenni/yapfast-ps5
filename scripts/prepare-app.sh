@@ -217,6 +217,37 @@ if "Canvas::present" not in text:
     path.write_text(text)
 PY
 
+python3 - <<'PY'
+import pathlib
+
+# The app's libc heap is too small for the UI's frame buffers; operator new
+# would trap. Route every C++ allocation through app/src/yap_mem.cpp, which
+# takes a block of direct memory and falls back to malloc.
+path = pathlib.Path("tooling/native/app_cpp_runtime.cpp")
+text = path.read_text()
+if "yap_mem_alloc" not in text:
+    old = "    int posix_memalign(void **address, std::size_t alignment, std::size_t size);\n}"
+    if old not in text:
+        raise SystemExit("unexpected allocation runtime; cannot route it to yap_mem")
+    new = ("    int posix_memalign(void **address, std::size_t alignment, std::size_t size);\n"
+           "    void *yap_mem_alloc(std::size_t size, std::size_t alignment);\n"
+           "    void yap_mem_free(void *address);\n}")
+    text = text.replace(old, new, 1)
+    old = "    return malloc(size == 0 ? 1 : size);"
+    if old not in text:
+        raise SystemExit("unexpected allocate(); cannot route it to yap_mem")
+    text = text.replace(old, "    return yap_mem_alloc(size == 0 ? 1 : size, 16);", 1)
+    old = "    return posix_memalign(&address, alignment, size == 0 ? 1 : size) == 0 ? address : nullptr;"
+    if old not in text:
+        raise SystemExit("unexpected allocate_aligned(); cannot route it to yap_mem")
+    text = text.replace(old, "    (void)address;\n    return yap_mem_alloc(size == 0 ? 1 : size, alignment);", 1)
+    count = text.count("    free(address);")
+    if count < 8:
+        raise SystemExit("unexpected operator delete set; cannot route it to yap_mem")
+    text = text.replace("    free(address);", "    yap_mem_free(address);")
+    path.write_text(text)
+PY
+
 cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp "$root"/app/src/*.inc src/
 cp "$root"/app/sce_sys/param-games.json sce_sys/param.json
 mkdir -p assets
