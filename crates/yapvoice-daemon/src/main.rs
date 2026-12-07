@@ -12,6 +12,8 @@ mod discord_store;
 #[cfg(feature = "discord-text")]
 mod discord_text;
 mod ipc;
+#[cfg(feature = "ps5")]
+mod ps5_audio;
 mod state;
 mod voice;
 
@@ -74,6 +76,8 @@ fn main() {
             return;
         };
         log_msg(&format!("listening on 127.0.0.1:{}", config.port));
+        #[cfg(feature = "ps5")]
+        ps5_audio::probe_if_asked(&config.dir);
         #[cfg(feature = "discord-text")]
         discord_text::start_session(shared.clone(), &config.dir);
         server.serve(listener).await;
