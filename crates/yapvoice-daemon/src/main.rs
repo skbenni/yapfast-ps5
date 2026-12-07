@@ -1,11 +1,19 @@
 mod config;
 #[cfg(feature = "discord-text")]
+mod auth_trace;
+#[cfg(feature = "discord-text")]
 mod discord_cookies;
 #[cfg(feature = "discord-text")]
 mod discord_captcha;
 #[cfg(feature = "discord-text")]
+mod discord_gateway;
+#[cfg(feature = "discord-text")]
+mod discord_store;
+#[cfg(feature = "discord-text")]
 mod discord_text;
 mod ipc;
+#[cfg(feature = "ps5")]
+mod ps5_audio;
 mod state;
 mod voice;
 
@@ -39,12 +47,14 @@ fn main() {
     ));
     notify("Yapfast voice", &format!("daemon on port {}", config.port));
 
-    if std::env::var("YAPVOICE_BACKEND").as_deref() != Ok("discord") {
-        log_msg("no Discord backend selected; running the mock voice backend");
-    }
+    log_msg(&format!("voice engine: {}", voice::engine()));
+    #[cfg(feature = "discord-text")]
+    init_tracing();
 
     let (events, receiver) = mpsc::channel::<VoiceEvent>();
     let shared = std::sync::Arc::new(Shared::new());
+    #[cfg(feature = "discord-text")]
+    auth_trace::init(shared.clone());
     {
         let shared = shared.clone();
         std::thread::spawn(move || pump(receiver, shared));
@@ -61,19 +71,72 @@ fn main() {
     };
 
     runtime.block_on(async {
-        #[cfg(feature = "discord-text")]
-        discord_text::start_notification_poller(shared.clone());
-        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                log_msg(&format!("bind 127.0.0.1:{} failed: {error}", config.port));
-                notify("Yapfast voice", "port busy");
-                return;
-            }
+        let Some(listener) = bind_or_take_over(&config).await else {
+            notify("Yapfast voice", "port busy: restart the console to update the daemon");
+            return;
         };
         log_msg(&format!("listening on 127.0.0.1:{}", config.port));
+        #[cfg(feature = "ps5")]
+        ps5_audio::probe_if_asked(&config.dir);
+        #[cfg(feature = "discord-text")]
+        discord_text::start_session(shared.clone(), &config.dir);
         server.serve(listener).await;
     });
+}
+
+/// Binds the IPC port. When an older daemon holds it, asks that one to
+/// quit (daemons from this version on understand `quit`) and tries again,
+/// so loading a new ELF updates a running daemon.
+async fn bind_or_take_over(config: &Config) -> Option<tokio::net::TcpListener> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for attempt in 0..6 {
+        match tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await {
+            Ok(listener) => return Some(listener),
+            Err(error) => log_msg(&format!(
+                "bind 127.0.0.1:{} failed (attempt {}): {error}",
+                config.port,
+                attempt + 1
+            )),
+        }
+        if attempt == 0 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", config.port)).await {
+                Ok(stream) => {
+                    let (reader, mut writer) = stream.into_split();
+                    let hello = format!(
+                        "C 1 hello {} {} updater
+C 2 quit
+",
+                        yapvoice_proto::PROTOCOL_VERSION,
+                        config.token
+                    );
+                    let _ = writer.write_all(hello.as_bytes()).await;
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    let answer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        let mut seen = Vec::new();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let done = line.starts_with("S 2 ") || line.starts_with("S 1 err");
+                            seen.push(line);
+                            if done {
+                                break;
+                            }
+                        }
+                        seen
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let verdict = answer
+                        .iter()
+                        .find(|line| line.starts_with("S 2 ") || line.starts_with("S 1 err"))
+                        .cloned()
+                        .unwrap_or_else(|| "no answer".into());
+                    log_msg(&format!("asked the running daemon to quit: {verdict}"));
+                }
+                Err(error) => log_msg(&format!("could not reach the running daemon: {error}")),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+    None
 }
 
 fn pump(receiver: mpsc::Receiver<VoiceEvent>, shared: std::sync::Arc<Shared>) {
@@ -100,6 +163,31 @@ fn pump(receiver: mpsc::Receiver<VoiceEvent>, shared: std::sync::Arc<Shared>) {
             }
         }
     }
+}
+
+/// Sends the voice libraries' own messages (DAVE, MLS) to the log.
+#[cfg(feature = "discord-text")]
+fn init_tracing() {
+    struct LogWriter;
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(buffer);
+            let text = text.trim_end();
+            if !text.is_empty() {
+                log_msg(text);
+            }
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_writer(|| LogWriter)
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
 }
 
 fn init_log(path: &std::path::Path) {

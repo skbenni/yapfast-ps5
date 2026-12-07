@@ -49,6 +49,11 @@ constexpr std::uint32_t kLeft = 0x0080;
 constexpr std::uint32_t kL1 = 0x0400;
 constexpr std::uint32_t kR1 = 0x0800;
 constexpr std::uint32_t kOptions = 0x0008;
+constexpr std::uint32_t kL2 = 0x0100;
+constexpr std::uint32_t kR2 = 0x0200;
+constexpr std::uint32_t kL3 = 0x0002;
+constexpr std::uint32_t kR3 = 0x0004;
+constexpr std::uint32_t kTouchPad = 0x100000;
 } // namespace
 
 bool Pad::open()
@@ -84,13 +89,20 @@ PadState Pad::poll()
     current.circle = (bits & kCircle) != 0;
     current.square = (bits & kSquare) != 0;
     current.triangle = (bits & kTriangle) != 0;
-    current.up = (bits & kUp) != 0 || data.left_y < kStickLow || data.right_y < kStickLow;
-    current.down = (bits & kDown) != 0 || data.left_y > kStickHigh || data.right_y > kStickHigh;
-    current.left = (bits & kLeft) != 0 || data.left_x < kStickLow || data.right_x < kStickLow;
-    current.right = (bits & kRight) != 0 || data.left_x > kStickHigh || data.right_x > kStickHigh;
+    current.up = (bits & kUp) != 0 || data.left_y < kStickLow;
+    current.down = (bits & kDown) != 0 || data.left_y > kStickHigh;
+    current.left = (bits & kLeft) != 0 || data.left_x < kStickLow;
+    current.right = (bits & kRight) != 0 || data.left_x > kStickHigh;
     current.l1 = (bits & kL1) != 0;
     current.r1 = (bits & kR1) != 0;
+    current.l2 = (bits & kL2) != 0 || data.l2 > 160;
+    current.r2 = (bits & kR2) != 0 || data.r2 > 160;
+    current.l3 = (bits & kL3) != 0;
+    current.r3 = (bits & kR3) != 0;
+    current.touchpad = (bits & kTouchPad) != 0;
     current.options = (bits & kOptions) != 0;
+    const bool scroll_up = data.right_y < kStickLow;
+    const bool scroll_down = data.right_y > kStickHigh;
 
     PadState edges;
     edges.cross = current.cross && !previous_.cross;
@@ -100,11 +112,17 @@ PadState Pad::poll()
     edges.options = current.options && !previous_.options;
     edges.l1 = current.l1 && !previous_.l1;
     edges.r1 = current.r1 && !previous_.r1;
+    edges.l2 = current.l2 && !previous_.l2;
+    edges.r2 = current.r2 && !previous_.r2;
+    edges.l3 = current.l3 && !previous_.l3;
+    edges.r3 = current.r3 && !previous_.r3;
+    edges.touchpad = current.touchpad && !previous_.touchpad;
 
-    const bool held[4] = {current.up, current.right, current.down, current.left};
-    bool *const out[4] = {&edges.up, &edges.right, &edges.down, &edges.left};
+    bool scroll_edges[2] = {false, false};
+    const bool held[6] = {current.up, current.right, current.down, current.left, scroll_up, scroll_down};
+    bool *const out[6] = {&edges.up, &edges.right, &edges.down, &edges.left, &scroll_edges[0], &scroll_edges[1]};
     const unsigned long long now = now_ms();
-    for (int index = 0; index < 4; ++index)
+    for (int index = 0; index < 6; ++index)
     {
         if (!held[index])
         {
@@ -120,7 +138,7 @@ PadState Pad::poll()
         else if (now >= next_repeat_[index])
         {
             *out[index] = true;
-            next_repeat_[index] = now + 120;
+            next_repeat_[index] = now + (index >= 4 ? 60 : 110);
         }
         else
         {
@@ -128,6 +146,7 @@ PadState Pad::poll()
         }
     }
 
+    edges.scroll = scroll_edges[0] ? -1 : scroll_edges[1] ? 1 : 0;
     previous_ = current;
     return edges;
 }

@@ -45,6 +45,12 @@ jobs:
       - name: Cargo tests (Discord text backend)
         run: cargo +stable test -p yapvoice-daemon --features discord-text
 
+      - name: App UI preview (host render)
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iapp/src             app/src/yap_gfx.cpp app/src/yap_ui.cpp             app/preview/preview_client.cpp app/preview/preview_main.cpp             -o "$RUNNER_TEMP/yap-preview"
+          mkdir -p "$RUNNER_TEMP/ui-preview"
+          "$RUNNER_TEMP/yap-preview" "$RUNNER_TEMP/ui-preview"
+
       - name: Install PS5 Payload SDK
         run: |
           curl -fsSL --retry 3 \
@@ -67,6 +73,7 @@ jobs:
       - name: Cargo build (PS5 voice daemon ELF)
         env:
           PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+          YAPFAST_BUILD: ${{ github.sha }}
         run: bash scripts/build-daemon.sh
 
       - name: Stage daemon artifact

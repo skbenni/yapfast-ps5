@@ -1,0 +1,11 @@
+[package]
+name = "opus-ps5"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "libopus 1.5.2 (float build, no SIMD), built with the target's C compiler, and a small safe wrapper"
+build = "build.rs"
+links = "opus"
+
+[build-dependencies]
+cc = "1"

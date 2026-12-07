@@ -45,8 +45,9 @@ impl VoiceBackend for MockBackend {
         let stop = self.stop.clone();
         let volumes = self.volumes.clone();
         let muted = self.muted;
-        if guild == 0 || channel == 0 {
-            return Err("mock backend needs a guild and a channel".into());
+        let _ = guild; // 0 for a call in a direct message
+        if channel == 0 {
+            return Err("mock backend needs a channel".into());
         }
         self.worker = Some(thread::spawn(move || {
             thread::sleep(Duration::from_millis(350));

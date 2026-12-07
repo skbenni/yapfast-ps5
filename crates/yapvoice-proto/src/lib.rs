@@ -12,7 +12,7 @@
 //! outside `[A-Za-z0-9._-]`. Argument lists are explicit (`part_end <n>`,
 //! `speaking <n> ...`) so the C++ side needs no JSON parser.
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_LINE: usize = 16 * 1024;
 pub const DEFAULT_PORT: u16 = 17777;
 pub const ELFLD_PORT: u16 = 9021;
