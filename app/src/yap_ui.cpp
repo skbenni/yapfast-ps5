@@ -174,6 +174,7 @@ struct Ui
     std::string notice;
     Col notice_color = kAmber;
     unsigned long long notice_until = 0;
+    int mic_seen = 0;
     std::string acked_message;
     unsigned long long last_poll = 0;
     unsigned long long started = 0;
@@ -518,20 +519,6 @@ void icon_chevron(Surface &s, float cx, float cy, float size, bool down, Col col
         s.line(cx - size / 4, cy - size / 2, cx + size / 4, cy, t, color);
         s.line(cx + size / 4, cy, cx - size / 4, cy + size / 2, t, color);
     }
-}
-
-void icon_qr(Surface &s, int x, int y, int size, Col color)
-{
-    const int cell = size / 7;
-    const int corners[3][2] = {{0, 0}, {4, 0}, {0, 4}};
-    for (const auto &corner : corners)
-    {
-        s.rrect_outline(x + corner[0] * cell, y + corner[1] * cell, cell * 3, cell * 3, 3, std::max(2, cell / 2), color);
-        s.fill(x + corner[0] * cell + cell, y + corner[1] * cell + cell, cell, cell, color);
-    }
-    s.fill(x + 4 * cell, y + 4 * cell, cell, cell, color);
-    s.fill(x + 6 * cell, y + 5 * cell, cell, cell * 2, color);
-    s.fill(x + 5 * cell, y + 6 * cell, cell, cell, color);
 }
 
 void icon_key(Surface &s, int x, int y, int size, Col color, Col bg)
@@ -1080,7 +1067,10 @@ void join_voice(Client &c, const Channel &channel)
         return;
     }
     c.join(guild, id, channel.name);
-    notice("Joining " + channel.name + "\xE2\x80\xA6", kGreen);
+    if (st.mic == 2)
+        notice("No microphone found: plug a headset into your controller", kRed);
+    else
+        notice("Joining " + channel.name + "\xE2\x80\xA6", kGreen);
     open_call();
 }
 
@@ -1102,7 +1092,10 @@ void start_dm_call(Client &c, const State &st)
         return;
     }
     c.join(0, id, dm->name);
-    notice("Calling " + dm->name + "\xE2\x80\xA6", kGreen);
+    if (st.mic == 2)
+        notice("No microphone found: plug a headset into your controller", kRed);
+    else
+        notice("Calling " + dm->name + "\xE2\x80\xA6", kGreen);
     open_call();
 }
 
@@ -2933,7 +2926,18 @@ void draw_call(Surface &s, Client &c, const State &st)
     s.text(right - sw, 36, status, Font::BodyBold, live ? kGreen : kAmber);
     icon_signal(s, right - sw - 40, 34, 26, live ? kGreen : kAmber);
 
-    const int grid_top = 116;
+    int grid_top = 116;
+    if (st.mic == 2)
+    {
+        const std::string text = "No microphone found. Plug a headset into your controller so others can hear you.";
+        const int bw = std::min(kW - 160, measure(text, Font::Small) + 84);
+        const int bx = (kW - bw) / 2;
+        s.rrect(bx, 104, bw, 48, 24, kRed, 40);
+        s.circle(bx + 32.0f, 128.0f, 12.0f, kRed);
+        s.text_center(bx + 32, 117, "!", Font::Small, kWhite);
+        s.text(bx + 56, 116, text, Font::Small, kText);
+        grid_top = 176;
+    }
 
     // The people.
     const int controls_y = kContentH - 150;
@@ -3349,13 +3353,12 @@ void draw_login(Surface &s, Client &, const State &st)
         const char *title;
         const char *sub;
     };
-    const Option options[3] = {
-        {"Scan a QR code", "Open Discord on your phone and scan"},
+    const Option options[2] = {
         {"E-mail and password", "Type them here; captcha and 2FA work too"},
         {"Use a token", "Paste it on a page opened from your phone or PC"},
     };
-    int y = 420;
-    for (int i = 0; i < 3; ++i)
+    int y = 440;
+    for (int i = 0; i < 2; ++i)
     {
         const bool focus = g.login_choice == i && !g.login_flow;
         const int w = 720;
@@ -3366,8 +3369,6 @@ void draw_login(Surface &s, Client &, const State &st)
         s.circle(x + 54.0f, y + 45.0f, 30.0f, focus ? kAccent : kBg4);
         const Col ink = kWhite;
         if (i == 0)
-            icon_qr(s, x + 37, y + 28, 34, ink);
-        else if (i == 1)
             icon_mail(s, x + 36, y + 27, 36, ink);
         else
             icon_key(s, x + 35, y + 26, 38, ink, focus ? kAccent : kBg4);
@@ -3474,7 +3475,7 @@ void draw_login(Surface &s, Client &, const State &st)
         s.text(cx + 50, 196, "How it works", Font::Heading, kText);
         const char *steps[3][2] = {
             {"Start the voice service", "Load yapvoice-daemon.elf with your payload loader."},
-            {"Link your account", "Scan the QR code with the Discord app on your phone."},
+            {"Link your account", "Sign in with your e-mail and password, or a token."},
             {"Play and talk", "Close the app or start a game: calls keep running."},
         };
         int sy = 290;
@@ -3595,18 +3596,13 @@ void handle_login(Client &c, const PadState &pad, const State &st)
         return;
     }
     if (pad.up)
-        g.login_choice = (g.login_choice + 2) % 3;
+        g.login_choice = (g.login_choice + 1) % 2;
     if (pad.down)
-        g.login_choice = (g.login_choice + 1) % 3;
+        g.login_choice = (g.login_choice + 1) % 2;
     if (pad.cross)
     {
         g.login_password = false;
         if (g.login_choice == 0)
-        {
-            g.login_flow = true;
-            c.link_discord();
-        }
-        else if (g.login_choice == 1)
         {
             open_keyboard(KeyMode::Email);
         }
@@ -4044,6 +4040,15 @@ void frame(Client &c, const PadState &pad, Surface &s, unsigned long long now_ms
     }
     if (linked && g.login_flow)
         g.login_flow = false;
+    // A headset plugged in or out.
+    if (st.mic != g.mic_seen)
+    {
+        if (g.mic_seen != 0 && st.mic == 2)
+            notice("No microphone found: plug a headset into your controller", kRed);
+        else if (g.mic_seen == 2 && st.mic == 1)
+            notice("Microphone connected", kGreen);
+        g.mic_seen = st.mic;
+    }
 
     if (g.overlay != Overlay::None)
         handle_overlay(c, pad, st);
@@ -4256,6 +4261,7 @@ void preview_scene(Client &c, const char *scene)
         }
         else
         {
+            st.mic = 2;
             st.voice_engine = "mock";
             st.call_state = "connected";
             st.call_channel_name = "Mara";
