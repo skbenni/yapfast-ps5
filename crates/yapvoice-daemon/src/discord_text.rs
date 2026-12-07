@@ -60,6 +60,9 @@ static CLIENT_LAUNCH_ID: OnceLock<String> = OnceLock::new();
 static LAUNCH_SIGNATURE: OnceLock<String> = OnceLock::new();
 static HEARTBEAT_SESSION: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
 static TEST_SERVER: OnceLock<Option<String>> = OnceLock::new();
+static FINGERPRINT: Mutex<Option<String>> = Mutex::new(None);
+static MFA_CODE: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> = Mutex::new(None);
+const CANCELLED: &str = "Discord login was cancelled";
 
 fn test_server() -> Option<&'static str> {
     TEST_SERVER
@@ -262,6 +265,54 @@ async fn trace_environment(client: &Client) {
         if LEARNED_BUILD.load(Ordering::Relaxed) { "read from discord.com/app" } else { "built-in fallback" },
         started.elapsed().as_millis()
     ));
+    learn_fingerprint(client).await;
+}
+
+/// The fingerprint anonymous requests carry in `X-Fingerprint`, once known.
+fn fingerprint() -> Option<String> {
+    FINGERPRINT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Asks Discord for this device's fingerprint, as the web client does before
+/// anyone signs in. The answer also sets the device cookies. Login requests
+/// without either are asked for a captcha far more often, and a captcha is
+/// what lets a QR login's ticket run out.
+async fn learn_fingerprint(client: &Client) {
+    let url = format!("{}/experiments?with_guild_experiments=true", api_base());
+    let started = std::time::Instant::now();
+    let response = client
+        .get(&url)
+        .header("X-Super-Properties", super_properties())
+        .header("X-Discord-Locale", "en-US")
+        .header("X-Discord-Timezone", get_timezone())
+        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            trace::log(&format!(
+                "experiments FAILED after {} ms: {}",
+                started.elapsed().as_millis(),
+                trace::chain(&error)
+            ));
+            return;
+        }
+    };
+    let head = trace::response_head(&response);
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let found = body["fingerprint"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    trace::log(&format!(
+        "<- experiments {head} in {} ms; fingerprint {}",
+        started.elapsed().as_millis(),
+        found.as_deref().map_or_else(|| "none".to_owned(), trace::secret)
+    ));
+    if found.is_some() {
+        *FINGERPRINT.lock().unwrap_or_else(|p| p.into_inner()) = found;
+    }
 }
 
 struct AuthGuard;
@@ -864,6 +915,10 @@ async fn remote_auth_login(
         .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .json(&body);
     let mut sent = vec!["X-Super-Properties", "X-Discord-Locale", "X-Discord-Timezone"];
+    if let Some(fingerprint) = fingerprint() {
+        sent.push("X-Fingerprint");
+        request = request.header("X-Fingerprint", fingerprint);
+    }
     if let Some((captcha, solution)) = solved {
         for (name, value) in captcha.headers(solution) {
             sent.push(name);
@@ -946,6 +1001,259 @@ async fn remote_auth_login(
             trace::log("success answer without encrypted_token");
             LoginError::Failed("Discord did not return a login token".to_owned())
         })
+}
+
+/// Hands a two-factor code to the password login waiting for one. False
+/// when no login waits.
+pub(crate) fn submit_mfa(code: String) -> bool {
+    match MFA_CODE.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        Some(sender) => sender.send(code).is_ok(),
+        None => false,
+    }
+}
+
+/// Logs in with an e-mail address (or phone number) and password, as
+/// discord.com/login does. Unlike a QR login, nothing runs out while the
+/// captcha is solved: the same request is simply sent again with the answer.
+/// An account with two-factor login then asks for a code, typed on the
+/// console. The password is never written anywhere.
+pub async fn link_password(
+    shared: Arc<Shared>,
+    dir: PathBuf,
+    login: String,
+    password: String,
+) -> Result<(), String> {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("Discord login is already running".into());
+    }
+    AUTH_CANCELLED.store(false, Ordering::SeqCst);
+    let _guard = AuthGuard;
+    trace::begin("e-mail and password");
+    let login = login.trim().to_owned();
+    trace::log(&format!(
+        "login {} | password <{} chars>",
+        trace::secret(&login),
+        password.chars().count()
+    ));
+    if login.is_empty() || password.is_empty() {
+        return Err("Enter your e-mail address and your password".into());
+    }
+    publish(&shared, "auth_status", &["CONNECTING".into()]);
+    let client = new_http_client().inspect_err(|error| trace::log(&format!("HTTPS client FAILED: {error}")))?;
+    tokio::select! {
+        _ = trace_environment(&client) => {}
+        _ = wait_for_auth_cancel() => return Err(CANCELLED.into()),
+    }
+    let body = json!({
+        "login": login,
+        "password": password,
+        "undelete": false,
+        "login_source": null,
+        "gift_code_sku_id": null,
+    });
+    drop(password);
+    publish(&shared, "auth_status", &["CHECKING PASSWORD".into()]);
+    let answer = match auth_post(&client, &shared, "/auth/login", &body).await? {
+        Ok(answer) => answer,
+        Err((status, value)) => return Err(login_refusal(&value, status)),
+    };
+    drop(body);
+    if let Some(token) = answer["token"].as_str().filter(|token| !token.is_empty()) {
+        trace::log("password accepted: Discord handed over the login");
+        return complete_token_login(shared, dir, token.to_owned()).await;
+    }
+    if answer["mfa"].as_bool() == Some(true) {
+        let ticket = answer["ticket"]
+            .as_str()
+            .filter(|ticket| !ticket.is_empty())
+            .ok_or("Discord asked for a two-factor code but sent no ticket")?
+            .to_owned();
+        trace::log(&format!(
+            "two-factor login: authenticator {} | backup codes {} | sms {}",
+            answer["totp"], answer["backup"], answer["sms"]
+        ));
+        let token = mfa_login(&client, &shared, &ticket).await?;
+        return complete_token_login(shared, dir, token).await;
+    }
+    trace::log("Discord's answer has neither a login nor a two-factor ticket");
+    Err("Discord did not hand over a login".into())
+}
+
+/// Waits for two-factor codes from the console until Discord takes one.
+async fn mfa_login(client: &Client, shared: &Shared, ticket: &str) -> Result<String, String> {
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            *MFA_CODE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+    let (sender, mut codes) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *MFA_CODE.lock().unwrap_or_else(|p| p.into_inner()) = Some(sender);
+    let _waiting = Waiting;
+    publish(shared, "auth_status", &["ENTER 2FA CODE".into()]);
+    notify("Yapfast", "Enter your two-factor code");
+    loop {
+        let code = tokio::select! {
+            code = codes.recv() => code.ok_or("The two-factor entry ended")?,
+            _ = wait_for_auth_cancel() => {
+                trace::log("cancelled while waiting for the two-factor code");
+                return Err(CANCELLED.into());
+            }
+        };
+        let code: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+        let authenticator = code.len() == 6 && code.chars().all(|c| c.is_ascii_digit());
+        trace::log(&format!(
+            "two-factor code entered: {} chars, {}",
+            code.len(),
+            if authenticator { "authenticator code" } else { "backup code" }
+        ));
+        publish(shared, "auth_status", &["CHECKING CODE".into()]);
+        let path = if authenticator { "/auth/mfa/totp" } else { "/auth/mfa/backup" };
+        let body = json!({"code": code, "ticket": ticket, "login_source": null, "gift_code_sku_id": null});
+        match auth_post(client, shared, path, &body).await? {
+            Ok(answer) => {
+                return answer["token"]
+                    .as_str()
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Discord took the code but sent no login".to_owned());
+            }
+            Err((_, value)) if value["code"].as_u64() == Some(60008) => {
+                trace::log("Discord says the code is wrong; waiting for another");
+                publish(shared, "auth_status", &["WRONG 2FA CODE".into()]);
+            }
+            Err((status, value)) => return Err(login_refusal(&value, status)),
+        }
+    }
+}
+
+/// Posts `body` to one of Discord's sign-in endpoints, showing a captcha on
+/// the phone each time Discord asks for one and sending the same request
+/// again with the answer. The outer error ends the login; the inner one is
+/// Discord's refusal, with its body.
+async fn auth_post(
+    client: &Client,
+    shared: &Shared,
+    path: &str,
+    body: &Value,
+) -> Result<Result<Value, (StatusCode, Value)>, String> {
+    const TRIES: usize = 3;
+    let url = format!("{}{path}", api_base());
+    let mut solved: Option<(Captcha, String)> = None;
+    for shown in 0..=TRIES {
+        let mut request = client
+            .post(&url)
+            .header("X-Super-Properties", super_properties())
+            .header("X-Discord-Locale", "en-US")
+            .header("X-Discord-Timezone", get_timezone())
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(header::REFERER, "https://discord.com/login")
+            .json(body);
+        if let Some(fingerprint) = fingerprint() {
+            request = request.header("X-Fingerprint", fingerprint);
+        }
+        if let Some((captcha, solution)) = &solved {
+            for (name, value) in captcha.headers(solution) {
+                request = request.header(name, value);
+            }
+        }
+        trace::log(&format!(
+            "-> POST {path} (attempt {}{}, fingerprint {})",
+            shown + 1,
+            if solved.is_some() { ", with captcha answer" } else { "" },
+            if fingerprint().is_some() { "yes" } else { "no" }
+        ));
+        let started = std::time::Instant::now();
+        let response = tokio::select! {
+            response = request.send() => response.map_err(|error| {
+                trace::log(&format!("POST FAILED after {} ms: {}", started.elapsed().as_millis(), trace::chain(&error)));
+                format!("Could not reach Discord: {}", trace::chain(&error))
+            })?,
+            _ = wait_for_auth_cancel() => return Err(CANCELLED.into()),
+        };
+        let status = response.status();
+        trace::log(&format!("<- {} in {} ms", trace::response_head(&response), started.elapsed().as_millis()));
+        let text = tokio::select! {
+            text = response.text() => text.unwrap_or_default(),
+            _ = wait_for_auth_cancel() => return Err(CANCELLED.into()),
+        };
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        trace::log(&format!(
+            "<- body: {}",
+            if value.is_null() { trace::short(&text, 300) } else { trace::redacted(&value) }
+        ));
+        if status.is_success() {
+            return Ok(Ok(value));
+        }
+        let Some(captcha) = Captcha::from_body(&value) else {
+            return Ok(Err((status, value)));
+        };
+        if shown == TRIES {
+            trace::log("giving up: Discord kept asking for a captcha");
+            return Err("Discord did not accept the captcha. Try again.".into());
+        }
+        let solution = captcha_on_phone(shared, &captcha).await?;
+        solved = Some((captcha, solution));
+    }
+    unreachable!("the last captcha returns")
+}
+
+/// Shows `captcha` on the phone through the QR code and waits for its answer.
+async fn captcha_on_phone(shared: &Shared, captcha: &Captcha) -> Result<String, String> {
+    let page = Page::serve(captcha).await?;
+    trace::log(&format!("captcha page for the phone: {}", page.url));
+    publish_qr(shared, &page.url)?;
+    publish(shared, "auth_status", &["SOLVE CAPTCHA ON PHONE".into()]);
+    notify("Yapfast", "Solve the Discord captcha on your phone");
+    let waited = std::time::Instant::now();
+    let solution = tokio::select! {
+        solution = page.solution() => solution.inspect_err(|error| trace::log(&format!("captcha page ended: {error}")))?,
+        _ = wait_for_auth_cancel() => {
+            trace::log("cancelled while waiting for the captcha");
+            return Err(CANCELLED.into());
+        }
+    };
+    trace::log(&format!(
+        "captcha answer received after {} s: {}",
+        waited.elapsed().as_secs(),
+        trace::secret(&solution)
+    ));
+    clear_qr(shared);
+    publish(shared, "auth_status", &["CHECKING CAPTCHA".into()]);
+    Ok(solution)
+}
+
+/// What to tell the person when Discord refuses a sign-in.
+fn login_refusal(value: &Value, status: StatusCode) -> String {
+    let mut codes = Vec::new();
+    let mut messages = Vec::new();
+    if let Some(fields) = value["errors"].as_object() {
+        for field in fields.values() {
+            for error in field["_errors"].as_array().into_iter().flatten() {
+                codes.push(error["code"].as_str().unwrap_or_default().to_owned());
+                messages.push(error["message"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+    }
+    trace::log(&format!(
+        "login REFUSED: HTTP {} code {} field errors {:?}",
+        status.as_u16(),
+        value["code"],
+        codes
+    ));
+    if codes.iter().any(|code| code == "ACCOUNT_LOGIN_VERIFICATION_EMAIL") {
+        return "New login location: Discord sent you an e-mail. Approve the login there, then log in again.".into();
+    }
+    if codes.iter().any(|code| code == "INVALID_LOGIN") {
+        return "The e-mail address or the password is wrong.".into();
+    }
+    if let Some(message) = messages.iter().find(|message| !message.is_empty()) {
+        return message.clone();
+    }
+    match value["message"].as_str().filter(|message| !message.is_empty()) {
+        Some(message) => format!("Discord refused the login: {message}"),
+        None => format!("Discord refused the login (HTTP {})", status.as_u16()),
+    }
 }
 
 pub async fn link_token(shared: Arc<Shared>, dir: PathBuf, input: String) -> Result<(), String> {

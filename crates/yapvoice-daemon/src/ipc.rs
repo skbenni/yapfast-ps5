@@ -309,6 +309,43 @@ fn run(
             "Discord backend is not enabled",
         )],
         #[cfg(feature = "discord-text")]
+        "auth_password" => {
+            let (Some(login), Some(password)) = (
+                command.args.first().map(|value| unescape(value)),
+                command.args.get(1).map(|value| unescape(value)),
+            ) else {
+                return vec![Line::error(seq, "argument", "e-mail and password are required")];
+            };
+            let shared = shared.clone();
+            let dir = config.dir.clone();
+            tokio::spawn(async move {
+                match crate::discord_text::link_password(shared.clone(), dir, login, password).await {
+                    Ok(()) => crate::log_msg("auth: password login completed"),
+                    Err(error) if error == "Discord login was cancelled" => {
+                        crate::log_msg("auth: password login cancelled");
+                        auth_cancelled(&shared);
+                    }
+                    Err(error) => {
+                        crate::log_msg(&format!("auth: password login failed: {error}"));
+                        crate::notify("Yapfast Discord", &error);
+                        shared.publish("auth_error", &[error]);
+                    }
+                }
+            });
+            vec![Line::reply(seq, true)]
+        }
+        #[cfg(feature = "discord-text")]
+        "auth_mfa" => {
+            let Some(code) = command.args.first().map(|value| unescape(value)) else {
+                return vec![Line::error(seq, "argument", "a code is required")];
+            };
+            if crate::discord_text::submit_mfa(code) {
+                vec![Line::reply(seq, true)]
+            } else {
+                vec![Line::error(seq, "auth", "no login is waiting for a code")]
+            }
+        }
+        #[cfg(feature = "discord-text")]
         "auth_cancel" => {
             if !crate::discord_text::cancel_login() {
                 auth_cancelled(&shared);
@@ -343,7 +380,8 @@ fn run(
                 guild = last_guild;
                 channel = last_channel;
             }
-            if guild == 0 || channel == 0 {
+            // A call in a direct message has no server: guild is 0 there.
+            if channel == 0 {
                 return vec![Line::error(seq, "no_channel", "no channel to join")];
             }
             if name.is_empty() {

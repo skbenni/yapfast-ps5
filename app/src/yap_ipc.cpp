@@ -722,6 +722,10 @@ void Client::handle_event(const std::vector<std::string> &tokens)
             }
         }
     }
+    else if (verb == "voice_engine" && n >= 4)
+    {
+        state_.voice_engine = tokens[3];
+    }
     else if (verb == "state" && n >= 9)
     {
         state_.call_state = tokens[3];
@@ -848,6 +852,29 @@ void Client::link_discord_token(const std::string &token)
     state_.auth_url.clear();
     std::string escaped = wire::escape(token);
     std::string command = "C " + std::to_string(seq_++) + " auth_token " + escaped;
+    wire::wipe(escaped);
+    pending_.push_back(std::move(command));
+}
+
+void Client::link_discord_password(const std::string &login, const std::string &password)
+{
+    state_.last_error.clear();
+    state_.auth_status = "CONNECTING";
+    state_.qr_width = 0;
+    state_.qr_bits.clear();
+    state_.auth_url.clear();
+    std::string user = wire::escape(login);
+    std::string secret = wire::escape(password);
+    std::string command = "C " + std::to_string(seq_++) + " auth_password " + user + " " + secret;
+    wire::wipe(secret);
+    pending_.push_back(std::move(command));
+}
+
+void Client::send_discord_mfa(const std::string &code)
+{
+    state_.auth_status = "CHECKING CODE";
+    std::string escaped = wire::escape(code);
+    std::string command = "C " + std::to_string(seq_++) + " auth_mfa " + escaped;
     wire::wipe(escaped);
     pending_.push_back(std::move(command));
 }

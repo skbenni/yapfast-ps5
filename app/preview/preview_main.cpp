@@ -8,7 +8,7 @@
 
 int main(int argc, char **argv)
 {
-    const char *scenes[] = {"login", "login-qr", "login-log", "chat", "chat-call", "voice", "actions", "keyboard", "friends", "dm", "settings", "rail"};
+    const char *scenes[] = {"login", "login-qr", "login-log", "login-2fa", "chat", "chat-call", "voice", "call", "call-dm", "actions", "keyboard", "friends", "dm", "settings", "rail"};
     const std::string out = argc > 1 ? argv[1] : ".";
     for (const char *scene : scenes)
     {

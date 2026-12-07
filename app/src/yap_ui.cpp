@@ -68,7 +68,8 @@ enum class Overlay
     Actions,
     Voice,
     Settings,
-    Pins
+    Pins,
+    Call // the full-screen call
 };
 
 enum class KeyMode
@@ -76,7 +77,10 @@ enum class KeyMode
     Message,
     Edit,
     Token,
-    VoiceIds
+    VoiceIds,
+    Email,
+    Password,
+    Mfa
 };
 
 enum class HomeMode
@@ -156,6 +160,13 @@ struct Ui
 
     int login_choice = 0;
     bool login_flow = false;
+    bool login_password = false; // the running login is the e-mail one
+    std::string login_email;
+
+    int call_row = 1; // 0: the people, 1: the buttons
+    int call_tile = 0;
+    int call_control = 0;
+    unsigned long long call_opened = 0;
     bool show_auth_log = false; // the full login trace over the login screen
     int auth_log_scroll = 0;    // lines scrolled up from the newest
 
@@ -598,6 +609,27 @@ void icon_signal(Surface &s, int x, int y, int size, Col color)
     }
 }
 
+void icon_screen(Surface &s, int x, int y, int size, Col color)
+{
+    const float f = static_cast<float>(size);
+    s.rrect_outline(x, y + static_cast<int>(f * 0.12f), size, static_cast<int>(f * 0.62f), 5, 3, color);
+    s.fill(x + static_cast<int>(f * 0.44f), y + static_cast<int>(f * 0.74f), static_cast<int>(f * 0.12f) + 1,
+           static_cast<int>(f * 0.12f), color);
+    s.fill(x + static_cast<int>(f * 0.26f), y + static_cast<int>(f * 0.86f), static_cast<int>(f * 0.48f), 3, color);
+    const float cx = x + f * 0.5f;
+    s.line(cx, y + f * 0.6f, cx, y + f * 0.26f, 3.0f, color);
+    s.line(cx, y + f * 0.24f, cx - f * 0.13f, y + f * 0.37f, 3.0f, color);
+    s.line(cx, y + f * 0.24f, cx + f * 0.13f, y + f * 0.37f, 3.0f, color);
+}
+
+void icon_mail(Surface &s, int x, int y, int size, Col color)
+{
+    const float f = static_cast<float>(size);
+    s.rrect_outline(x, y + static_cast<int>(f * 0.18f), size, static_cast<int>(f * 0.64f), 5, 3, color);
+    s.line(x + 4.0f, y + f * 0.24f, x + f * 0.5f, y + f * 0.56f, 3.0f, color);
+    s.line(x + f - 4.0f, y + f * 0.24f, x + f * 0.5f, y + f * 0.56f, 3.0f, color);
+}
+
 void button_glyph(Surface &s, int x, int y, Button button)
 {
     constexpr int size = 30;
@@ -813,6 +845,32 @@ bool in_call(const State &st)
     return st.call_state != "idle";
 }
 
+void toggle_mute(Client &c, const State &st);
+
+// Opens the full-screen call; Circle goes back to the chats and the call
+// goes on, Triangle leaves it.
+void open_call()
+{
+    g.overlay = Overlay::Call;
+    g.call_row = 1;
+    g.call_control = 0;
+    g.call_tile = 0;
+    g.call_opened = g.now;
+}
+
+// The preview has no voice service: its calls are pretend, kept here.
+void demo_call(Client &c, unsigned long long guild, unsigned long long channel, const std::string &name)
+{
+    State &st = c.mutable_state();
+    st.call_state = "connected";
+    st.call_guild = guild;
+    st.call_channel = channel;
+    st.call_channel_name = name;
+    st.call_since = static_cast<unsigned long long>(g.unix_now);
+    st.voice_engine = "discord";
+    open_call();
+}
+
 std::string channel_title(const State &st)
 {
     if (g.channel.empty())
@@ -1003,8 +1061,10 @@ void open_keyboard(KeyMode mode)
     g.key_col = 0;
     if (mode == KeyMode::Message)
         g.key_text = g.drafts[g.channel];
-    if (mode == KeyMode::Token)
+    if (mode == KeyMode::Token || mode == KeyMode::Password || mode == KeyMode::Mfa)
         g.key_text.clear();
+    if (mode == KeyMode::Email)
+        g.key_text = g.login_email;
     if (!g.key_text.empty())
         g.key_shift = false;
 }
@@ -1016,7 +1076,7 @@ void join_voice(Client &c, const Channel &channel)
     const State &st = c.state();
     if (st.call_channel == id && in_call(st))
     {
-        g.overlay = Overlay::Voice;
+        open_call();
         return;
     }
     if (guild == 0 || id == 0)
@@ -1024,8 +1084,36 @@ void join_voice(Client &c, const Channel &channel)
         notice("That voice channel has no valid id");
         return;
     }
+    if (g.demo)
+    {
+        demo_call(c, guild, id, channel.name);
+        return;
+    }
     c.join(guild, id, channel.name);
     notice("Joining " + channel.name + "\xE2\x80\xA6", kGreen);
+    open_call();
+}
+
+// Triangle in a direct message: calls the people in it.
+void start_dm_call(Client &c, const State &st)
+{
+    const DirectMessage *dm = find_dm(st, g.channel);
+    const unsigned long long id = std::strtoull(g.channel.c_str(), nullptr, 10);
+    if (!dm || id == 0)
+        return;
+    if (in_call(st) && st.call_channel == id)
+    {
+        open_call();
+        return;
+    }
+    if (g.demo)
+    {
+        demo_call(c, 0, id, dm->name);
+        return;
+    }
+    c.join(0, id, dm->name);
+    notice("Calling " + dm->name + "\xE2\x80\xA6", kGreen);
+    open_call();
 }
 
 // ---------------------------------------------------------------- keyboard
@@ -1073,6 +1161,12 @@ void key_type(const std::string &piece)
     }
     if (g.key_mode == KeyMode::Token && (piece == " " || target.size() >= 4096))
         return;
+    if (g.key_mode == KeyMode::Email && (piece == " " || target.size() >= 320))
+        return;
+    if (g.key_mode == KeyMode::Password && target.size() >= 128)
+        return;
+    if (g.key_mode == KeyMode::Mfa && (piece == " " || target.size() >= 12))
+        return;
     if ((g.key_mode == KeyMode::Message || g.key_mode == KeyMode::Edit) && target.size() + piece.size() > 2000)
         return;
     target += piece;
@@ -1093,11 +1187,33 @@ void key_backspace()
     target.erase(cut);
 }
 
+const char *submit_label()
+{
+    switch (g.key_mode)
+    {
+    case KeyMode::Token:
+        return "Link";
+    case KeyMode::VoiceIds:
+        return "Join";
+    case KeyMode::Edit:
+        return "Save";
+    case KeyMode::Email:
+        return "Next";
+    case KeyMode::Password:
+        return "Log in";
+    case KeyMode::Mfa:
+        return "Confirm";
+    case KeyMode::Message:
+        break;
+    }
+    return "Send";
+}
+
 void close_keyboard()
 {
     if (g.key_mode == KeyMode::Message)
         g.drafts[g.channel] = g.key_text;
-    if (g.key_mode == KeyMode::Token)
+    if (g.key_mode == KeyMode::Token || g.key_mode == KeyMode::Password || g.key_mode == KeyMode::Mfa)
         wire::wipe(g.key_text);
     if (g.key_mode == KeyMode::Edit)
     {
@@ -1183,9 +1299,40 @@ void key_submit(Client &c)
         }
         c.join(guild, channel, g.ids[2].empty() ? "Voice" : g.ids[2]);
         notice("Join request sent to the voice service", kGreen);
-        g.overlay = Overlay::Voice;
+        open_call();
         break;
     }
+    case KeyMode::Email:
+        if (g.key_text.empty())
+        {
+            notice("Enter the e-mail address of your Discord account");
+            return;
+        }
+        g.login_email = g.key_text;
+        open_keyboard(KeyMode::Password);
+        break;
+    case KeyMode::Password:
+        if (g.key_text.empty())
+        {
+            notice("Enter your password");
+            return;
+        }
+        c.link_discord_password(g.login_email, g.key_text);
+        wire::wipe(g.key_text);
+        g.login_flow = true;
+        g.login_password = true;
+        g.overlay = Overlay::None;
+        break;
+    case KeyMode::Mfa:
+        if (g.key_text.size() < 6)
+        {
+            notice("Enter the 6-digit code or one of your backup codes");
+            return;
+        }
+        c.send_discord_mfa(g.key_text);
+        wire::wipe(g.key_text);
+        g.overlay = Overlay::None;
+        break;
     }
 }
 
@@ -1285,6 +1432,15 @@ void draw_keyboard(Surface &s, const State &st)
     case KeyMode::VoiceIds:
         title = "Join a voice channel by id";
         break;
+    case KeyMode::Email:
+        title = "E-mail or phone number of your Discord account";
+        break;
+    case KeyMode::Password:
+        title = "Password for " + g.login_email;
+        break;
+    case KeyMode::Mfa:
+        title = "Two-factor code";
+        break;
     }
     const int x0 = 206;
     const int width = 1508;
@@ -1320,6 +1476,13 @@ void draw_keyboard(Surface &s, const State &st)
             value.assign(std::min<std::size_t>(g.key_text.size(), 60), '*');
             value += "   " + std::to_string(g.key_text.size()) + " characters";
         }
+        if (g.key_mode == KeyMode::Password)
+        {
+            std::size_t letters = 0;
+            for (const char byte : g.key_text)
+                letters += (static_cast<unsigned char>(byte) & 0xc0) != 0x80;
+            value.assign(std::min<std::size_t>(letters, 60), '*');
+        }
         const int max_w = width - 48;
         // Show the end of long text.
         while (measure(value, Font::Body) > max_w && value.size() > 1)
@@ -1332,7 +1495,10 @@ void draw_keyboard(Surface &s, const State &st)
         if (value.empty())
         {
             const char *placeholder = g.key_mode == KeyMode::Token ? "Type or paste nothing here: it stays on your console"
-                                                                   : "Type with the keys below";
+                                      : g.key_mode == KeyMode::Email    ? "you@example.com"
+                                      : g.key_mode == KeyMode::Password ? "Your password only goes to Discord and is never saved"
+                                      : g.key_mode == KeyMode::Mfa      ? "6-digit code from your authenticator app, or a backup code"
+                                                                        : "Type with the keys below";
             s.text(x0 + 24, field_y + 24, placeholder, Font::Body, kFaint);
         }
         else
@@ -1373,9 +1539,7 @@ void draw_keyboard(Surface &s, const State &st)
         s.rrect(x, y, w, 62, 14, fill);
         std::string label = kActions[i];
         if (i == 4)
-            label = g.key_mode == KeyMode::Token ? "Link" : g.key_mode == KeyMode::VoiceIds ? "Join"
-                    : g.key_mode == KeyMode::Edit                     ? "Save"
-                                                                      : "Send";
+            label = submit_label();
         if (i == 1)
             label = g.key_layer == 1 ? "abc" : "&123";
         s.text_center(x + w / 2, y + 18, label, Font::BodyBold, selected ? kWhite : kText);
@@ -1643,7 +1807,9 @@ void draw_voice_panel(Surface &s, const State &st, int y)
            connected ? kGreen : kAmber);
     std::string where = st.call_channel_name.empty() ? "Voice channel" : st.call_channel_name;
     const Guild *guild = find_guild(st, std::to_string(st.call_guild));
-    if (guild)
+    if (st.call_guild == 0)
+        where = "Call with " + where;
+    else if (guild)
         where += " / " + guild->name;
     s.text(kSideX + 18, y + 46, ellipsize(where, Font::Small, 220), Font::Small, kMuted);
     if (connected && st.call_since > 0 && g.unix_now > static_cast<long long>(st.call_since))
@@ -1653,8 +1819,7 @@ void draw_voice_panel(Surface &s, const State &st, int y)
         std::snprintf(buffer, sizeof buffer, "%lld:%02lld:%02lld", elapsed / 3600, elapsed / 60 % 60, elapsed % 60);
         s.text(kSideX + 18, y + 66, buffer, Font::Small, kFaint);
     }
-    s.circle(kSideX + 290, y + 44, 22, kBg3);
-    icon_hangup(s, kSideX + 276, y + 30, 28, kRed);
+    button_glyph(s, kSideX + 272, y + 28, Button::Triangle);
 }
 
 void draw_sidebar(Surface &s, Client &c, const State &st)
@@ -2102,24 +2267,30 @@ void draw_right(Surface &s, Client &c, const State &st)
     if (in_call(st))
     {
         card(s, x + 16, y + 8, kRightW - 32, 150, 16, kBg3);
-        const bool connected = st.call_state == "connected";
-        icon_signal(s, x + 34, y + 28, 20, connected ? kGreen : kAmber);
-        s.text(x + 64, y + 24, connected ? "In a voice call" : "Connecting\xE2\x80\xA6", Font::BodyBold,
-               connected ? kGreen : kAmber);
+        const bool real = st.voice_engine == "discord";
+        const bool live = real && st.call_state == "connected";
+        icon_signal(s, x + 34, y + 28, 20, live ? kGreen : kAmber);
+        s.text(x + 64, y + 24, live ? "In a voice call" : real ? "Connecting\xE2\x80\xA6" : "Preview call",
+               Font::BodyBold, live ? kGreen : kAmber);
         s.text(x + 34, y + 58, ellipsize(st.call_channel_name, Font::Body, kRightW - 80), Font::Body, kText);
+        // Who Discord says is in the channel; who talks comes from the engine.
         int ax = x + 34;
         int shown = 0;
-        for (const Participant &p : st.participants)
+        const std::string channel = std::to_string(st.call_channel);
+        for (const VoiceMember &m : st.voice_members)
         {
             if (shown == 6)
                 break;
-            if (p.speaking)
-                s.circle(ax + 18.0f, y + 116.0f, 21.0f, kGreen);
-            avatar(s, c, ax, y + 98, 36, "user", std::to_string(p.id), "", p.name);
+            if (st.call_guild == 0 || m.channel != channel || m.user_id == st.me.id)
+                continue;
+            for (const Participant &p : st.participants)
+                if (real && p.speaking && std::to_string(p.id) == m.user_id)
+                    s.circle(ax + 18.0f, y + 116.0f, 21.0f, kGreen);
+            avatar(s, c, ax, y + 98, 36, "user", m.user_id, m.avatar, m.name);
             ax += 42;
             ++shown;
         }
-        if (st.participants.empty())
+        if (shown == 0)
             s.text(x + 34, y + 104, "Just you so far", Font::Small, kMuted);
         y += 176;
     }
@@ -2155,7 +2326,7 @@ Hints current_hints(const State &st)
                  {Button::L2, "Shift"}, {Button::R2, "Symbols"}};
         if (g.key_mode == KeyMode::VoiceIds)
             hints.push_back({Button::R1, "Next field"});
-        hints.push_back({Button::Options, g.key_mode == KeyMode::Token ? "Link" : g.key_mode == KeyMode::VoiceIds ? "Join" : "Send"});
+        hints.push_back({Button::Options, submit_label()});
         hints.push_back({Button::Circle, "Close"});
         return hints;
     case Overlay::Actions:
@@ -2164,6 +2335,9 @@ Hints current_hints(const State &st)
     case Overlay::Settings:
     case Overlay::Pins:
         return {{Button::Cross, "Select"}, {Button::Circle, "Close"}};
+    case Overlay::Call:
+        return {{Button::Dpad, "Move"}, {Button::Cross, "Select"}, {Button::Square, st.muted ? "Unmute" : "Mute"},
+                {Button::Triangle, "Leave call"}, {Button::Circle, "Back to chats"}};
     case Overlay::None:
         break;
     }
@@ -2172,7 +2346,9 @@ Hints current_hints(const State &st)
         if (g.show_auth_log)
             return {{Button::Triangle, "Close log"}};
         std::vector<std::pair<Button, std::string>> login;
-        if (g.login_flow || st.qr_width > 0)
+        if (st.auth_status == "ENTER 2FA CODE" || st.auth_status == "WRONG 2FA CODE")
+            login = {{Button::Cross, "Enter code"}, {Button::Circle, "Cancel"}};
+        else if (g.login_flow || st.qr_width > 0)
             login = {{Button::Circle, "Cancel"}};
         else
             login = {{Button::Dpad, "Choose"}, {Button::Cross, "Continue"}};
@@ -2195,7 +2371,9 @@ Hints current_hints(const State &st)
     }
     if (!g.channel.empty())
         hints.push_back({Button::Options, "Message"});
-    hints.push_back({Button::Triangle, "Voice"});
+    hints.push_back({Button::Triangle, in_call(st)                          ? "Call"
+                                       : g.channel_dm && !g.channel.empty() ? "Start call"
+                                                                            : "Voice"});
     if (in_call(st))
         hints.push_back({Button::Square, st.muted ? "Unmute" : "Mute"});
     return hints;
@@ -2528,12 +2706,422 @@ void run_voice(Client &c, const State &st)
     case 3:
         c.join_last();
         notice("Joining your last voice channel\xE2\x80\xA6", kGreen);
+        open_call();
         break;
     default:
         g.key_field = 0;
         open_keyboard(KeyMode::VoiceIds);
         break;
     }
+}
+
+// ---------------------------------------------------------------- call screen
+// The call, full screen as in Discord's apps: a tile for everyone in it,
+// and the buttons under them. Circle goes back to the chats while the call
+// goes on; Triangle here leaves it.
+struct CallTile
+{
+    std::string user_id;
+    std::string name;
+    std::string avatar;
+    bool me = false;
+    bool muted = false;
+    bool deafened = false;
+    bool speaking = false;
+    bool streaming = false;
+    bool connected = true;
+};
+
+constexpr int kCallMaxTiles = 12;
+constexpr int kCallControls = 4;
+
+bool real_voice(const State &st)
+{
+    return st.voice_engine == "discord";
+}
+
+std::vector<CallTile> call_tiles(const State &st)
+{
+    std::vector<CallTile> tiles;
+    CallTile me;
+    me.user_id = st.me.id;
+    me.name = st.me.name.empty() ? "You" : st.me.name;
+    me.avatar = st.me.avatar;
+    me.me = true;
+    me.muted = st.muted || st.deafened;
+    me.deafened = st.deafened;
+    tiles.push_back(me);
+    const std::string channel = std::to_string(st.call_channel);
+    if (st.call_guild != 0)
+    {
+        // Who Discord says is in the channel.
+        for (const VoiceMember &member : st.voice_members)
+        {
+            if (member.channel != channel || (!st.me.id.empty() && member.user_id == st.me.id))
+                continue;
+            CallTile tile;
+            tile.user_id = member.user_id;
+            tile.name = member.name;
+            tile.avatar = member.avatar;
+            tile.muted = member.muted || member.deafened;
+            tile.deafened = member.deafened;
+            tile.streaming = member.streaming;
+            tiles.push_back(tile);
+        }
+    }
+    else if (const DirectMessage *dm = find_dm(st, channel))
+    {
+        CallTile tile;
+        tile.user_id = dm->group ? dm->id : dm->user_id;
+        tile.name = dm->name;
+        tile.avatar = dm->group ? std::string() : dm->avatar;
+        tile.connected = false; // until they pick up
+        tiles.push_back(tile);
+    }
+    // Who is talking comes from the voice engine.
+    if (real_voice(st))
+    {
+        for (CallTile &tile : tiles)
+        {
+            for (const Participant &p : st.participants)
+            {
+                if (!tile.user_id.empty() && std::to_string(p.id) == tile.user_id)
+                {
+                    tile.speaking = p.speaking;
+                    tile.connected = true;
+                }
+            }
+        }
+    }
+    return tiles;
+}
+
+int call_cols(int count)
+{
+    if (count <= 3)
+        return std::max(1, count);
+    if (count == 4)
+        return 2;
+    return count <= 9 ? 3 : 4;
+}
+
+std::string call_control_label(const State &st, int control)
+{
+    switch (control)
+    {
+    case 0:
+        return st.muted ? "Unmute" : "Mute";
+    case 1:
+        return st.deafened ? "Undeafen" : "Deafen";
+    case 2:
+        return "Share your screen (not available on the PS5 yet)";
+    default:
+        return "Leave call";
+    }
+}
+
+void toggle_mute(Client &c, const State &st)
+{
+    if (g.demo)
+        c.mutable_state().muted = !st.muted;
+    else
+        c.set_mute(!st.muted);
+}
+
+void toggle_deafen(Client &c, const State &st)
+{
+    if (g.demo)
+        c.mutable_state().deafened = !st.deafened;
+    else
+        c.set_deafen(!st.deafened);
+}
+
+void leave_call(Client &c)
+{
+    if (g.demo)
+    {
+        State &st = c.mutable_state();
+        st.call_state = "idle";
+        st.call_channel = 0;
+        st.call_since = 0;
+    }
+    else
+    {
+        c.leave();
+    }
+    g.overlay = Overlay::None;
+    notice("Left the call");
+}
+
+void draw_call_tile(Surface &s, Client &c, const CallTile &t, int x, int y, int w, int h, bool focus, int more)
+{
+    const Col base = kAvatarColors[hash_of(t.user_id.empty() ? t.name : t.user_id) %
+                                   (sizeof kAvatarColors / sizeof kAvatarColors[0])];
+    s.rrect(x, y, w, h, 16, mix(0x141519, base, 64));
+    if (focus)
+        s.rrect_outline(x - 7, y - 7, w + 14, h + 14, 22, 3, kWhite);
+    if (more > 0)
+    {
+        s.text_center(x + w / 2, y + h / 2 - 30, "+" + std::to_string(more), Font::Display, kText);
+        return;
+    }
+    const int size = std::clamp(h * 2 / 5, 56, 168);
+    const int ax = x + (w - size) / 2;
+    const int ay = y + (h - size) / 2 - h / 16;
+    if (t.speaking)
+        s.ring(ax + size / 2.0f, ay + size / 2.0f, size / 2.0f + 7.0f, 4.0f, kGreen);
+    avatar(s, c, ax, ay, size, "user", t.user_id, t.avatar, t.name);
+    if (t.speaking)
+        s.rrect_outline(x, y, w, h, 16, 3, kGreen);
+    if (!t.connected)
+        s.rrect(x, y, w, h, 16, 0x000000, 120);
+
+    std::string label = t.name;
+    if (!t.connected)
+        label += "  \xC2\xB7  not in the call";
+    label = ellipsize(label, Font::Small, std::max(80, w - 140));
+    const int icon = t.muted ? 30 : 0;
+    const int py = y + h - 50;
+    s.rrect(x + 12, py, measure(label, Font::Small) + 28 + icon, 38, 12, 0x000000, 150);
+    if (t.deafened)
+        icon_headphones(s, x + 24, py + 8, 22, kRed, true);
+    else if (t.muted)
+        icon_mic(s, x + 24, py + 8, 22, kRed, true);
+    s.text(x + 26 + icon, py + 8, label, Font::Small, kText);
+
+    if (t.streaming)
+    {
+        const int lw = measure("LIVE", Font::Small) + 24;
+        s.rrect(x + 14, y + 14, lw, 30, 8, kRed);
+        s.text(x + 26, y + 18, "LIVE", Font::Small, kWhite);
+        if (focus)
+        {
+            const int ww = glyph_width(Button::Cross) + 12 + measure("Watch", Font::Small) + 28;
+            const int wx = x + w - ww - 12;
+            s.rrect(wx, py, ww, 38, 12, 0x000000, 170);
+            button_glyph(s, wx + 14, py + 5, Button::Cross);
+            s.text(wx + 14 + glyph_width(Button::Cross) + 12, py + 8, "Watch", Font::Small, kText);
+        }
+    }
+}
+
+void draw_call(Surface &s, Client &c, const State &st)
+{
+    s.vgradient(0, 0, kW, kContentH, 0x0E0F14, 0x030304);
+    const bool dm_call = st.call_guild == 0;
+    const bool connected = st.call_state == "connected";
+
+    // Top: where, and how long.
+    if (dm_call)
+        icon_people(s, 52, 30, 30, kMuted);
+    else
+        icon_speaker(s, 52, 30, 30, kMuted);
+    s.text(98, 22, ellipsize(st.call_channel_name.empty() ? "Voice" : st.call_channel_name, Font::Title, 900),
+           Font::Title, kText);
+    std::string where = "Direct call";
+    if (!dm_call)
+    {
+        const Guild *guild = find_guild(st, std::to_string(st.call_guild));
+        where = guild ? guild->name : "Voice channel";
+    }
+    s.text(98, 58, ellipsize(where, Font::Small, 900), Font::Small, kMuted);
+    int right = kW - 52;
+    if (connected && st.call_since > 0 && g.unix_now > static_cast<long long>(st.call_since))
+    {
+        const long long elapsed = g.unix_now - static_cast<long long>(st.call_since);
+        char buffer[32];
+        std::snprintf(buffer, sizeof buffer, "%lld:%02lld:%02lld", elapsed / 3600, elapsed / 60 % 60, elapsed % 60);
+        const int tw = measure(buffer, Font::Body);
+        s.text(right - tw, 36, buffer, Font::Body, kMuted);
+        right -= tw + 28;
+    }
+    const bool live = connected && real_voice(st);
+    const std::string status = !real_voice(st) ? "Preview call"
+                               : connected     ? "Voice connected"
+                                               : "Connecting\xE2\x80\xA6";
+    const int sw = measure(status, Font::BodyBold);
+    s.text(right - sw, 36, status, Font::BodyBold, live ? kGreen : kAmber);
+    icon_signal(s, right - sw - 40, 34, 26, live ? kGreen : kAmber);
+
+    int grid_top = 116;
+    if (!real_voice(st))
+    {
+        const std::string text = "Preview call: this build has no voice engine yet, so nobody hears you, "
+                                 "and nobody sees you join or gets a call.";
+        const int bw = std::min(kW - 160, measure(text, Font::Small) + 84);
+        const int bx = (kW - bw) / 2;
+        s.rrect(bx, 104, bw, 48, 24, kAmber, 34);
+        s.circle(bx + 32.0f, 128.0f, 12.0f, kAmber);
+        s.text_center(bx + 32, 117, "!", Font::Small, 0x2A1E00);
+        s.text(bx + 56, 116, text, Font::Small, kText);
+        grid_top = 176;
+    }
+
+    // The people.
+    const int controls_y = kContentH - 150;
+    const int grid_bottom = controls_y - 40;
+    const std::vector<CallTile> tiles = call_tiles(st);
+    const int total = static_cast<int>(tiles.size());
+    const int count = std::min(total, kCallMaxTiles);
+    const int cols = call_cols(count);
+    const int rows = (count + cols - 1) / cols;
+    const int gap = 18;
+    const int area_w = kW - 2 * 80;
+    const int area_h = grid_bottom - grid_top;
+    int tw = (area_w - (cols - 1) * gap) / cols;
+    int th = tw * 9 / 16;
+    const int max_th = (area_h - (rows - 1) * gap) / rows;
+    if (th > max_th)
+    {
+        th = max_th;
+        tw = th * 16 / 9;
+    }
+    int ty = grid_top + (area_h - (rows * th + (rows - 1) * gap)) / 2;
+    for (int r = 0; r < rows; ++r)
+    {
+        const int in_row = std::min(cols, count - r * cols);
+        int tx = (kW - (in_row * tw + (in_row - 1) * gap)) / 2;
+        for (int k = 0; k < in_row; ++k)
+        {
+            const int index = r * cols + k;
+            const int more = index == kCallMaxTiles - 1 && total > kCallMaxTiles ? total - kCallMaxTiles + 1 : 0;
+            draw_call_tile(s, c, tiles[static_cast<std::size_t>(index)], tx, ty, tw, th,
+                           g.call_row == 0 && g.call_tile == index, more);
+            tx += tw + gap;
+        }
+        ty += th + gap;
+    }
+
+    // The buttons: mute, deafen, share screen, leave.
+    const int bw = 84;
+    const int bh = 76;
+    const int leave_w = 132;
+    const int bgap = 18;
+    const int bar_w = 3 * bw + leave_w + 3 * bgap + 44;
+    const int bar_x = (kW - bar_w) / 2;
+    s.rrect(bar_x, controls_y, bar_w, bh + 28, 32, 0x15161B, 240);
+    int bx = bar_x + 22;
+    const int by = controls_y + 14;
+    for (int i = 0; i < kCallControls; ++i)
+    {
+        const bool focus = g.call_row == 1 && g.call_control == i;
+        const int w = i == 3 ? leave_w : bw;
+        const bool off = (i == 0 && st.muted) || (i == 1 && st.deafened);
+        const Col fill = i == 3 ? 0xDA373C : off ? 0x3B2227 : 0x2B2D35;
+        s.rrect(bx, by, w, bh, 24, fill);
+        if (focus)
+            s.rrect_outline(bx - 6, by - 6, w + 12, bh + 12, 28, 3, kWhite);
+        const int icon = 34;
+        const int ix = bx + (w - icon) / 2;
+        const int iy = by + (bh - icon) / 2;
+        const Col ink = off ? kRed : kWhite;
+        switch (i)
+        {
+        case 0:
+            icon_mic(s, ix, iy, icon, ink, st.muted);
+            break;
+        case 1:
+            icon_headphones(s, ix, iy, icon, ink, st.deafened);
+            break;
+        case 2:
+            icon_screen(s, ix, iy, icon, kFaint);
+            break;
+        default:
+            icon_hangup(s, ix, iy, icon, kWhite);
+            break;
+        }
+        bx += w + bgap;
+    }
+    std::string label;
+    if (g.call_row == 1)
+    {
+        label = call_control_label(st, g.call_control);
+    }
+    else if (g.call_tile >= 0 && g.call_tile < count)
+    {
+        const CallTile &t = tiles[static_cast<std::size_t>(g.call_tile)];
+        label = t.streaming ? t.name + " is streaming" : t.me ? t.name + " (you)" : t.name;
+    }
+    s.text_center(kW / 2, controls_y + bh + 40, label, Font::Small, kMuted);
+}
+
+void handle_call(Client &c, const PadState &pad, const State &st)
+{
+    if (!in_call(st))
+    {
+        // The join may still be on its way; a call that ended closes this.
+        if (pad.circle || g.now - g.call_opened > 4000)
+            g.overlay = Overlay::None;
+        return;
+    }
+    if (pad.triangle)
+    {
+        leave_call(c);
+        return;
+    }
+    if (pad.circle)
+    {
+        g.overlay = Overlay::None;
+        notice("Still in the call: Triangle takes you back to it", kGreen);
+        return;
+    }
+    if (pad.square)
+        toggle_mute(c, st);
+    const std::vector<CallTile> tiles = call_tiles(st);
+    const int count = std::min(static_cast<int>(tiles.size()), kCallMaxTiles);
+    const int cols = call_cols(count);
+    if (g.call_row == 0)
+    {
+        g.call_tile = std::clamp(g.call_tile, 0, count - 1);
+        if (pad.left && g.call_tile > 0)
+            --g.call_tile;
+        if (pad.right && g.call_tile + 1 < count)
+            ++g.call_tile;
+        if (pad.up && g.call_tile >= cols)
+            g.call_tile -= cols;
+        if (pad.down)
+        {
+            if (g.call_tile + cols < count)
+                g.call_tile += cols;
+            else
+                g.call_row = 1;
+        }
+    }
+    else
+    {
+        if (pad.left)
+            g.call_control = (g.call_control + kCallControls - 1) % kCallControls;
+        if (pad.right)
+            g.call_control = (g.call_control + 1) % kCallControls;
+        if (pad.up)
+            g.call_row = 0;
+    }
+    if (!pad.cross)
+        return;
+    if (g.call_row == 1)
+    {
+        switch (g.call_control)
+        {
+        case 0:
+            toggle_mute(c, st);
+            break;
+        case 1:
+            toggle_deafen(c, st);
+            break;
+        case 2:
+            notice("Sharing your screen from the PS5 isn't possible yet", kAmber);
+            break;
+        default:
+            leave_call(c);
+            break;
+        }
+        return;
+    }
+    const CallTile &t = tiles[static_cast<std::size_t>(g.call_tile)];
+    if (t.streaming)
+        notice("Watching streams needs the voice engine, which isn't in this build yet", kAmber);
+    else if (!t.connected)
+        notice(t.name + " isn't in the call");
 }
 
 const char *const kStatuses[4] = {"online", "idle", "dnd", "invisible"};
@@ -2737,21 +3325,29 @@ std::string auth_text(const std::string &status)
     if (status.empty() || status == "SCAN WITH DISCORD MOBILE")
         return "Waiting for your phone";
     if (status == "CONNECTING")
-        return "Connecting to Discordâ¦";
+        return "Connecting to Discord\xE2\x80\xA6";
     if (status.rfind("SCANNED ", 0) == 0)
         return "Scanned by " + status.substr(8) + ": confirm on your phone";
     if (status == "SOLVE CAPTCHA ON PHONE")
         return "Solve the captcha on your phone";
     if (status == "CHECKING CAPTCHA" || status == "CHECKING TOKEN")
-        return "Checking with Discordâ¦";
+        return "Checking with Discord\xE2\x80\xA6";
     if (status == "RESTARTING QR LOGIN")
         return "Discord wants a fresh code: scan again";
     if (status == "OPEN TOKEN PAGE IN BROWSER")
         return "Waiting for the token page";
     if (status == "CANCELLING")
-        return "Cancellingâ¦";
+        return "Cancelling\xE2\x80\xA6";
     if (status == "CANCELLED")
         return "Login cancelled";
+    if (status == "CHECKING PASSWORD")
+        return "Checking your password\xE2\x80\xA6";
+    if (status == "ENTER 2FA CODE")
+        return "Enter your two-factor code";
+    if (status == "WRONG 2FA CODE")
+        return "That code didn't work: try again";
+    if (status == "CHECKING CODE")
+        return "Checking the code\xE2\x80\xA6";
     if (status == "FAILED")
         return "Login failed";
     return status;
@@ -2775,37 +3371,35 @@ void draw_login(Surface &s, Client &, const State &st)
         const char *title;
         const char *sub;
     };
-    const Option options[3] = {
-        {"Scan a QR code", "Recommended: open Discord on your phone and scan"},
+    const Option options[4] = {
+        {"Scan a QR code", "Open Discord on your phone and scan"},
+        {"E-mail and password", "Type them here; captcha and 2FA work too"},
         {"Use a token", "Paste it on a page opened from your phone or PC"},
         {"Explore a preview", "Sample conversations, nothing is sent anywhere"},
     };
-    int y = 430;
-    for (int i = 0; i < 3; ++i)
+    int y = 410;
+    for (int i = 0; i < 4; ++i)
     {
         const bool focus = g.login_choice == i && !g.login_flow;
         const int w = 720;
-        s.rrect(x, y, w, 104, 20, focus ? 0x24204A : 0x15161F, focus ? 255 : 220);
+        const int h = 90;
+        s.rrect(x, y, w, h, 20, focus ? 0x24204A : 0x15161F, focus ? 255 : 220);
         if (focus)
-            s.rrect_outline(x, y, w, 104, 20, 3, kAccent);
-        s.circle(x + 58.0f, y + 52.0f, 32.0f, focus ? kAccent : kBg4);
+            s.rrect_outline(x, y, w, h, 20, 3, kAccent);
+        s.circle(x + 54.0f, y + 45.0f, 30.0f, focus ? kAccent : kBg4);
         const Col ink = kWhite;
         if (i == 0)
-            icon_qr(s, x + 40, y + 34, 36, ink);
+            icon_qr(s, x + 37, y + 28, 34, ink);
         else if (i == 1)
-            icon_key(s, x + 38, y + 32, 40, ink, focus ? kAccent : kBg4);
+            icon_mail(s, x + 36, y + 27, 36, ink);
+        else if (i == 2)
+            icon_key(s, x + 35, y + 26, 38, ink, focus ? kAccent : kBg4);
         else
-            icon_eye(s, x + 38, y + 32, 40, ink, focus ? kAccent : kBg4);
-        s.text(x + 112, y + 24, options[i].title, Font::Title, kText);
-        s.text(x + 112, y + 60, options[i].sub, Font::Small, kMuted);
-        if (i == 0)
-        {
-            const int tw = measure("RECOMMENDED", Font::Small) + 20;
-            s.rrect(x + w - tw - 64, y + 26, tw, 26, 13, kGreen, 40);
-            s.text(x + w - tw - 54, y + 28, "RECOMMENDED", Font::Small, kGreen);
-        }
-        icon_chevron(s, x + w - 32.0f, y + 52.0f, 14.0f, false, focus ? kText : kFaint);
-        y += 120;
+            icon_eye(s, x + 35, y + 26, 38, ink, focus ? kAccent : kBg4);
+        s.text(x + 104, y + 18, options[i].title, Font::Title, kText);
+        s.text(x + 104, y + 54, options[i].sub, Font::Small, kMuted);
+        icon_chevron(s, x + w - 32.0f, y + 45.0f, 14.0f, false, focus ? kText : kFaint);
+        y += 102;
     }
     // Warning
     s.rrect(x, y + 14, 720, 92, 16, kAmber, 26);
@@ -2824,13 +3418,41 @@ void draw_login(Surface &s, Client &, const State &st)
     const bool qr = st.qr_width > 0 && st.qr_bits.size() >= static_cast<std::size_t>(st.qr_width) * st.qr_width;
     if (g.login_flow || qr)
     {
-        s.text(cx + 50, 196, token_page ? "Paste your token" : captcha ? "Solve the captcha" : "Log in with QR code",
+        const bool password = g.login_password && !token_page;
+        const bool two_factor = st.auth_status == "ENTER 2FA CODE" || st.auth_status == "WRONG 2FA CODE";
+        s.text(cx + 50, 196,
+               token_page ? "Paste your token"
+               : captcha  ? "Solve the captcha"
+               : password ? "Log in with e-mail"
+                          : "Log in with QR code",
                Font::Heading, kText);
         s.text(cx + 50, 248,
-               token_page ? "Scan to open the token page, paste, submit."
-               : captcha  ? "Scan to open the captcha on your phone."
-                          : "Discord app \xE2\x86\x92 Settings \xE2\x86\x92 Scan QR Code",
+               ellipsize(token_page ? "Scan to open the token page, paste, submit."
+                         : captcha  ? "Scan to open the captcha on your phone."
+                         : password ? g.login_email
+                                    : "Discord app \xE2\x86\x92 Settings \xE2\x86\x92 Scan QR Code",
+                         Font::Body, cw - 100),
                Font::Body, kMuted);
+        if (two_factor && !qr)
+        {
+            const bool wrong = st.auth_status == "WRONG 2FA CODE";
+            const Col tone = wrong ? kRed : kAccent;
+            const Col disc = mix(0x141522, tone, 110);
+            s.circle(cx + cw / 2.0f, 420.0f, 58.0f, disc);
+            icon_key(s, cx + cw / 2 - 26, 394, 52, kWhite, disc);
+            s.text_center(cx + cw / 2, 504, wrong ? "That code didn't work" : "Two-factor code needed", Font::Heading,
+                          wrong ? kRed : kText);
+            s.text_center(cx + cw / 2, 560, "Open your authenticator app and enter the", Font::Body, kMuted);
+            s.text_center(cx + cw / 2, 592, "6-digit code, or one of your backup codes.", Font::Body, kMuted);
+            const int bw = glyph_width(Button::Cross) + 14 + measure("Enter code", Font::BodyBold) + 48;
+            const int bx = cx + (cw - bw) / 2;
+            s.rrect(bx, 650, bw, 60, 30, kAccent);
+            button_glyph(s, bx + 24, 664, Button::Cross);
+            s.text(bx + 24 + glyph_width(Button::Cross) + 14, 666, "Enter code", Font::BodyBold, kWhite);
+            button_glyph(s, cx + cw / 2 - 70, 850, Button::Circle);
+            s.text(cx + cw / 2 - 30, 854, "Cancel", Font::Body, kMuted);
+            return;
+        }
         if (qr)
         {
             const int module = std::max(4, std::min(12, 400 / static_cast<int>(st.qr_width + 8)));
@@ -2856,7 +3478,7 @@ void draw_login(Surface &s, Client &, const State &st)
         else
         {
             draw_loading_dots(s, cx + cw / 2, 520);
-            const std::string status = st.auth_status.empty() ? "Preparing loginâ¦" : auth_text(st.auth_status);
+            const std::string status = st.auth_status.empty() ? "Preparing login\xE2\x80\xA6" : auth_text(st.auth_status);
             s.text_center(cx + cw / 2, 560, status, Font::BodyBold, st.auth_status == "FAILED" ? kRed : kAmber);
             if (!st.last_error.empty())
             {
@@ -2985,6 +3607,11 @@ void handle_login(Client &c, const PadState &pad, const State &st)
             }
             return;
         }
+        if (pad.cross && (st.auth_status == "ENTER 2FA CODE" || st.auth_status == "WRONG 2FA CODE"))
+        {
+            open_keyboard(KeyMode::Mfa);
+            return;
+        }
         if (pad.circle)
         {
             c.cancel_discord_link();
@@ -2993,17 +3620,22 @@ void handle_login(Client &c, const PadState &pad, const State &st)
         return;
     }
     if (pad.up)
-        g.login_choice = (g.login_choice + 2) % 3;
+        g.login_choice = (g.login_choice + 3) % 4;
     if (pad.down)
-        g.login_choice = (g.login_choice + 1) % 3;
+        g.login_choice = (g.login_choice + 1) % 4;
     if (pad.cross)
     {
+        g.login_password = false;
         if (g.login_choice == 0)
         {
             g.login_flow = true;
             c.link_discord();
         }
         else if (g.login_choice == 1)
+        {
+            open_keyboard(KeyMode::Email);
+        }
+        else if (g.login_choice == 2)
         {
             g.login_flow = true;
             c.link_discord_token_page();
@@ -3072,12 +3704,21 @@ void handle_main(Client &c, const PadState &pad, const State &st)
     }
     if (pad.triangle)
     {
-        g.overlay = Overlay::Voice;
-        g.voice_index = 0;
+        // In a call: back to it (and Triangle there leaves). In a direct
+        // message: call it. Elsewhere: the voice panel.
+        if (in_call(st))
+            open_call();
+        else if (g.channel_dm && !g.channel.empty())
+            start_dm_call(c, st);
+        else
+        {
+            g.overlay = Overlay::Voice;
+            g.voice_index = 0;
+        }
         return;
     }
     if (pad.square && in_call(st) && !(g.zone == Zone::Main && g.guild.empty() && !g.channel_dm))
-        c.set_mute(!st.muted);
+        toggle_mute(c, st);
     if (pad.r3)
         g.show_right = !g.show_right;
     if (pad.touchpad)
@@ -3162,12 +3803,7 @@ void handle_main(Client &c, const PadState &pad, const State &st)
             {
                 const Channel &channel = st.channels[static_cast<std::size_t>(row.index)];
                 if (channel.voice())
-                {
-                    if (!g.demo)
-                        join_voice(c, channel);
-                    else
-                        notice("Voice is not available in the preview");
-                }
+                    join_voice(c, channel);
                 else
                 {
                     open_channel(c, channel.id, false);
@@ -3329,6 +3965,9 @@ void handle_overlay(Client &c, const PadState &pad, const State &st)
         if (pad.circle || pad.touchpad)
             g.overlay = Overlay::None;
         break;
+    case Overlay::Call:
+        handle_call(c, pad, st);
+        break;
     case Overlay::Pins:
         if (pad.up)
             g.pin_index = std::max(0, g.pin_index - 1);
@@ -3462,6 +4101,13 @@ void frame(Client &c, const PadState &pad, Surface &s, unsigned long long now_ms
         draw_footer(s, now_state);
         return;
     }
+    if (g.overlay == Overlay::Call)
+    {
+        draw_call(s, c, now_state);
+        draw_toasts(s, c, now_state);
+        draw_footer(s, now_state);
+        return;
+    }
     s.clear(kBg2);
     draw_rail(s, c, now_state);
     draw_sidebar(s, c, now_state);
@@ -3499,6 +4145,7 @@ void frame(Client &c, const PadState &pad, Surface &s, unsigned long long now_ms
     case Overlay::Pins:
         draw_pins(s, c, now_state);
         break;
+    case Overlay::Call:
     case Overlay::None:
         break;
     }
@@ -3623,6 +4270,47 @@ void preview_scene(Client &c, const char *scene)
     g.channel = "2001";
     g.channel_dm = false;
     g.zone = Zone::Main;
+    if (name == "call" || name == "call-dm")
+    {
+        g.demo = true;
+        st.me = {"1", "Benni", "benni", "", "online"};
+        if (name == "call")
+        {
+            st.voice_engine = "discord";
+            st.call_state = "connected";
+            st.call_channel_name = "Lounge";
+            st.call_guild = 101;
+            st.call_channel = 2201;
+            st.voice_members.push_back({"2201", "13", "Jonas", "", false, true, false});
+            st.participants = {{11, "Mara", false, false, true, 100}, {12, "Alex", false, false, false, 100}};
+            for (VoiceMember &m : st.voice_members)
+                if (m.user_id == "12")
+                    m.streaming = true;
+        }
+        else
+        {
+            st.voice_engine = "mock";
+            st.call_state = "connected";
+            st.call_channel_name = "Mara";
+            st.call_guild = 0;
+            st.call_channel = 4001;
+        }
+        st.call_since = static_cast<unsigned long long>((g.unix_now == 0 ? 1765130400 : g.unix_now) - 754);
+        open_call();
+        g.call_row = name == "call" ? 0 : 1;
+        g.call_tile = 2;
+        return;
+    }
+    if (name == "login-2fa")
+    {
+        st = State{};
+        st.linked = true;
+        st.auth_status = "ENTER 2FA CODE";
+        g.login_flow = true;
+        g.login_password = true;
+        g.login_email = "benni@example.com";
+        return;
+    }
     if (name == "chat-call" || name == "voice")
     {
         st.call_state = "connected";
