@@ -157,7 +157,98 @@ if "*;" not in text:
     path.write_text(new_text)
 PY
 
-cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp src/
+python3 - <<'PY'
+import pathlib
+
+# The UI draws a whole frame in memory; Canvas::present copies it into the
+# tiled VideoOut buffer in one pass.
+path = pathlib.Path("src/demo_renderer.hpp")
+text = path.read_text()
+if "present(" not in text:
+    old = "    void text(unsigned x, unsigned y, std::string_view value, unsigned scale, Color color) noexcept;\n"
+    if old not in text:
+        raise SystemExit("unexpected Canvas declaration; cannot add present()")
+    text = text.replace(old, old + "    void present(const std::uint32_t *linear) noexcept;\n", 1)
+    path.write_text(text)
+
+path = pathlib.Path("src/demo_renderer.cpp")
+text = path.read_text()
+if "Canvas::present" not in text:
+    old = "void read_asset_text(const char *path, std::span<char> destination,"
+    if old not in text:
+        raise SystemExit("unexpected renderer source; cannot add Canvas::present")
+    present = '''void Canvas::present(const std::uint32_t *linear) noexcept
+{
+    static std::uint32_t x_low[frame_width];
+    static std::size_t x_block[frame_width];
+    static std::uint32_t y_low[frame_height];
+    static std::size_t y_block[frame_height];
+    static bool ready = false;
+    if (!ready)
+    {
+        const std::uint32_t blocks_per_row = (frame_width + 127U) >> 7;
+        for (unsigned x = 0; x < frame_width; ++x)
+        {
+            x_low[x] = ((x << 2) & 0xcU) ^ ((x << 5) & 0x380U) ^ ((x << 4) & 0x400U) ^
+                       ((x << 6) & 0x800U) ^ ((x << 9) & 0xa000U);
+            x_block[x] = static_cast<std::size_t>(x >> 7) << 16;
+        }
+        for (unsigned y = 0; y < frame_height; ++y)
+        {
+            y_low[y] = ((y << 4) & 0x70U) ^ ((y << 5) & 0xf00U) ^ ((y << 9) & 0x1000U) ^
+                       ((y << 8) & 0x4000U);
+            y_block[y] = static_cast<std::size_t>((y >> 7) * blocks_per_row) << 16;
+        }
+        ready = true;
+    }
+    auto *bytes = reinterpret_cast<std::uint8_t *>(pixels_);
+    for (unsigned y = 0; y < frame_height; ++y)
+    {
+        const std::uint32_t *row = linear + static_cast<std::size_t>(y) * frame_width;
+        const std::uint32_t low = y_low[y];
+        std::uint8_t *base = bytes + y_block[y];
+        for (unsigned x = 0; x < frame_width; ++x)
+            *reinterpret_cast<std::uint32_t *>(base + x_block[x] + (low ^ x_low[x])) = row[x];
+    }
+}
+
+'''
+    text = text.replace(old, present + old, 1)
+    path.write_text(text)
+PY
+
+python3 - <<'PY'
+import pathlib
+
+# The app's libc heap is too small for the UI's frame buffers; operator new
+# would trap. Route every C++ allocation through app/src/yap_mem.cpp, which
+# takes a block of direct memory and falls back to malloc.
+path = pathlib.Path("tooling/native/app_cpp_runtime.cpp")
+text = path.read_text()
+if "yap_mem_alloc" not in text:
+    old = "    int posix_memalign(void **address, std::size_t alignment, std::size_t size);\n}"
+    if old not in text:
+        raise SystemExit("unexpected allocation runtime; cannot route it to yap_mem")
+    new = ("    int posix_memalign(void **address, std::size_t alignment, std::size_t size);\n"
+           "    void *yap_mem_alloc(std::size_t size, std::size_t alignment);\n"
+           "    void yap_mem_free(void *address);\n}")
+    text = text.replace(old, new, 1)
+    old = "    return malloc(size == 0 ? 1 : size);"
+    if old not in text:
+        raise SystemExit("unexpected allocate(); cannot route it to yap_mem")
+    text = text.replace(old, "    return yap_mem_alloc(size == 0 ? 1 : size, 16);", 1)
+    old = "    return posix_memalign(&address, alignment, size == 0 ? 1 : size) == 0 ? address : nullptr;"
+    if old not in text:
+        raise SystemExit("unexpected allocate_aligned(); cannot route it to yap_mem")
+    text = text.replace(old, "    (void)address;\n    return yap_mem_alloc(size == 0 ? 1 : size, alignment);", 1)
+    count = text.count("    free(address);")
+    if count < 8:
+        raise SystemExit("unexpected operator delete set; cannot route it to yap_mem")
+    text = text.replace("    free(address);", "    yap_mem_free(address);")
+    path.write_text(text)
+PY
+
+cp "$root"/app/src/*.cpp "$root"/app/src/*.hpp "$root"/app/src/*.inc src/
 cp "$root"/app/sce_sys/param-games.json sce_sys/param.json
 mkdir -p assets
 

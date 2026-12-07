@@ -1,7 +1,7 @@
 [package]
 name = "yapvoice-daemon"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 license.workspace = true
 publish.workspace = true
 
@@ -11,9 +11,11 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 ps5 = { git = "https://github.com/neokuze/ps5-rust", optional = true, features = ["notify"] }
 ps5-std-rt = { git = "https://github.com/neokuze/ps5-rust", optional = true }
 base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 cookie_store = { version = "0.22", features = ["serde_json"], optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
+png = { version = "0.17", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "cookies"], optional = true }
 rsa = { version = "0.9", features = ["getrandom"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
@@ -23,14 +25,25 @@ tokio-tungstenite = { version = "0.26", default-features = false, features = ["c
 webpki-roots = { version = "1", optional = true }
 iana-time-zone = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
+# The voice engine: Opus, transport encryption, DAVE and its gateway messages.
+opus-ps5 = { path = "../opus-ps5", optional = true }
+davey = { path = "../../vendor/davey", optional = true }
+serenity-voice-model = { version = "0.3", optional = true }
+serde = { version = "1", optional = true }
+aes-gcm = { version = "0.10", optional = true }
+rand = { version = "0.8", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"], optional = true }
 
 [features]
 default = []
 discord-text = [
   "dep:base64",
+  "dep:flate2",
   "dep:futures-util",
   "dep:cookie_store",
   "dep:qrcode",
+  "dep:png",
   "dep:reqwest",
   "dep:rsa",
   "dep:rustls",
@@ -40,6 +53,14 @@ discord-text = [
   "dep:webpki-roots",
   "dep:iana-time-zone",
   "dep:url",
+  "dep:opus-ps5",
+  "dep:davey",
+  "dep:serenity-voice-model",
+  "dep:serde",
+  "dep:aes-gcm",
+  "dep:rand",
+  "dep:tracing",
+  "dep:tracing-subscriber",
 ]
 ps5 = ["dep:ps5", "dep:ps5-std-rt", "discord-text"]
 

@@ -52,7 +52,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new() -> Self {
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(16384);
         Self {
             inner: Mutex::new(Inner { state: Some(CallState::Idle), ..Inner::default() }),
             events,
@@ -67,6 +67,9 @@ impl Shared {
         let inner = self.lock();
         let mut lines = vec![state_line(&inner)];
         push_participant_lines(&inner, &mut lines);
+        // Which voice engine runs: the app says so while it is only the mock.
+        let engine = crate::voice::engine();
+        lines.push(Line::event("voice_engine", &[engine.to_owned()]));
         lines
     }
 
