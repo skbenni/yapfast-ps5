@@ -19,6 +19,47 @@ unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
+    fn getpid() -> c_int;
+    fn kernel_get_ucred_authid(pid: c_int) -> u64;
+    fn kernel_set_ucred_authid(pid: c_int, authid: u64) -> i32;
+    fn kernel_get_ucred_caps(pid: c_int, caps: *mut u8) -> i32;
+    fn kernel_set_ucred_caps(pid: c_int, caps: *const u8) -> i32;
+}
+
+/// Process identities a microphone may be opened as: this process's own,
+/// then system ones. The PS5 refuses a payload's identity (0x809b0081).
+const AUTHIDS: [(u64, &str); 5] = [
+    (0, "own"),
+    (0x4801_0000_0000_0013, "debug"),
+    (0x4800_0000_0000_0007, "shellcore"),
+    (0x4800_0000_0001_0003, "shellui"),
+    (0x4800_0000_0000_0010, "system"),
+];
+
+/// Gives the process full capabilities and tries each identity until
+/// `try_open` succeeds; keeps that identity. Returns its name.
+pub fn with_mic_identity(mut try_open: impl FnMut() -> i32) -> Result<(&'static str, i32), i32> {
+    let pid = unsafe { getpid() };
+    let own = unsafe { kernel_get_ucred_authid(pid) };
+    let mut caps = [0u8; 16];
+    unsafe { kernel_get_ucred_caps(pid, caps.as_mut_ptr()) };
+    log_msg(&format!("mic: pid {pid} authid 0x{own:016x} caps {caps:02x?}"));
+    let full = [0xffu8; 16];
+    let result = unsafe { kernel_set_ucred_caps(pid, full.as_ptr()) };
+    log_msg(&format!("mic: full caps -> {result}"));
+    let mut last = 0;
+    for (authid, name) in AUTHIDS {
+        let authid = if authid == 0 { own } else { authid };
+        let set = unsafe { kernel_set_ucred_authid(pid, authid) };
+        let handle = try_open();
+        log_msg(&format!("mic: as {name} (0x{authid:016x}, set {set}) -> 0x{handle:08x}"));
+        if handle >= 0 {
+            return Ok((name, handle));
+        }
+        last = handle;
+    }
+    unsafe { kernel_set_ucred_authid(pid, own) };
+    Err(last)
 }
 
 const RTLD_LAZY: c_int = 1;
@@ -231,6 +272,11 @@ fn probe_input(user: i32) {
         log_msg(&format!("audio probe: sceAudioInInit -> 0x{result:08x}"));
     }
     notify("Yapfast voice", "Audio test: talk into your microphone now");
+    let opened = with_mic_identity(|| unsafe { open(user, 0, 0, 256, 16_000, FORMAT_S16_MONO) });
+    if let Ok((name, handle)) = opened {
+        log_msg(&format!("audio probe: microphone opens as {name}"));
+        unsafe { close(handle) };
+    }
     let mut tries = Vec::new();
     for owner in [user, SYSTEM_USER, 0] {
         for kind in [0u32, 1, 2, 3, 4] {

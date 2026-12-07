@@ -49,10 +49,11 @@ impl Server {
         config: Arc<Config>,
         events: std::sync::mpsc::Sender<VoiceEvent>,
     ) -> Self {
+        let backend = Arc::new(Mutex::new(from_env(&config.dir)));
         Self {
             shared,
             config,
-            backend: Arc::new(Mutex::new(from_env())),
+            backend,
             events,
             clients: Arc::new(AtomicUsize::new(0)),
         }

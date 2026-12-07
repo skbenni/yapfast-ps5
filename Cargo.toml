@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/yapvoice-proto", "crates/yapvoice-daemon"]
+members = ["crates/opus-ps5", "crates/yapvoice-proto", "crates/yapvoice-daemon"]
 resolver = "2"
 default-members = ["crates/yapvoice-daemon"]
 

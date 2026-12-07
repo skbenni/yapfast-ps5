@@ -47,9 +47,9 @@ fn main() {
     ));
     notify("Yapfast voice", &format!("daemon on port {}", config.port));
 
-    if std::env::var("YAPVOICE_BACKEND").as_deref() != Ok("discord") {
-        log_msg("no Discord backend selected; running the mock voice backend");
-    }
+    log_msg(&format!("voice engine: {}", voice::engine()));
+    #[cfg(feature = "discord-text")]
+    init_tracing();
 
     let (events, receiver) = mpsc::channel::<VoiceEvent>();
     let shared = std::sync::Arc::new(Shared::new());
@@ -163,6 +163,31 @@ fn pump(receiver: mpsc::Receiver<VoiceEvent>, shared: std::sync::Arc<Shared>) {
             }
         }
     }
+}
+
+/// Sends the voice libraries' own messages (DAVE, MLS) to the log.
+#[cfg(feature = "discord-text")]
+fn init_tracing() {
+    struct LogWriter;
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(buffer);
+            let text = text.trim_end();
+            if !text.is_empty() {
+                log_msg(text);
+            }
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_writer(|| LogWriter)
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
 }
 
 fn init_log(path: &std::path::Path) {
