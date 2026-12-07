@@ -170,6 +170,13 @@ or profile panel on the right. The footer always shows what the buttons do.
   voice members arrive live ("Live" chip in the header); otherwise the app falls
   back to polling. DMs and mentions show as an in-app toast while the app is
   open and as a PS5 notification while you play. Do Not Disturb silences both.
+- Notifications follow your Discord notification settings like the phone app:
+  per server, category and channel (All messages / Only @mentions / Nothing),
+  mutes, suppressed @everyone and role mentions. Message requests and blocked
+  users never notify.
+- Loading a newer `yapvoice-daemon.elf` while one runs replaces it (from this
+  version on). The very first update from an older daemon needs a console
+  restart, as the old one cannot be asked to quit.
 - Timestamps use the console's time zone and 12/24-hour setting.
 - The daemon remembers the last guild/channel (`/data/yapfast/config.txt`).
   Pick the channel once in Discord, then JOIN LAST works from then on.

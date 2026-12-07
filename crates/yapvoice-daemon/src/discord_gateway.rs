@@ -503,7 +503,6 @@ pub(crate) fn apply_reaction(message: &mut Value, data: &Value, me: &str, add: b
 fn notify_message(shared: &Shared, data: &Value, channel: &str) {
     let (title, body, quiet) = {
         let store = store();
-        let me = store.me_id().to_owned();
         let author = data["member"]["nick"]
             .as_str()
             .or_else(|| data["author"]["global_name"].as_str())
@@ -511,13 +510,7 @@ fn notify_message(shared: &Shared, data: &Value, channel: &str) {
             .unwrap_or("Someone")
             .to_owned();
         let dm = data["guild_id"].is_null();
-        let mentions_me = data["mention_everyone"].as_bool().unwrap_or(false)
-            || data["mentions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|user| user["id"].as_str() == Some(me.as_str()));
-        if !(dm || mentions_me) {
+        if !store.notifies(data, discord_store::now_ms()) {
             return;
         }
         let text = discord_store::readable(data["content"].as_str().unwrap_or_default(), data, Some(&store));
@@ -599,13 +592,7 @@ fn dispatch(shared: &Arc<Shared>, kind: &str, data: &mut Value) {
                 store.learn_user(&data["author"]);
                 let me = store.me_id().to_owned();
                 let mine = data["author"]["id"].as_str() == Some(me.as_str());
-                let mentions_me = !mine
-                    && (data["mention_everyone"].as_bool().unwrap_or(false)
-                        || data["mentions"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|user| user["id"].as_str() == Some(me.as_str())));
+                let mentions_me = !mine && store.mentions_me(data);
                 let known_dm = store.private.iter().any(|p| p.id == channel);
                 if data["guild_id"].is_null() && !known_dm {
                     if let Some(user) = data["author"]["id"].as_str() {
@@ -631,7 +618,6 @@ fn dispatch(shared: &Arc<Shared>, kind: &str, data: &mut Value) {
                         cached = true;
                     }
                 }
-                let _ = mine;
                 cached
             };
             if cached {
@@ -843,6 +829,9 @@ fn dispatch(shared: &Arc<Shared>, kind: &str, data: &mut Value) {
                     crate::notify("Friend request", &format!("{name} sent you a friend request"));
                 }
             }
+        }
+        "USER_GUILD_SETTINGS_UPDATE" => {
+            store().guild_settings(data);
         }
         "SESSIONS_REPLACE" => {
             let me = {

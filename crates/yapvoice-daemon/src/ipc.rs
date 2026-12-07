@@ -416,6 +416,15 @@ fn run(
             vec![Line::reply(seq, true)]
         }
         "whoami" => vec![Line::reply(seq, true)],
+        // A newer daemon takes the port over: answer, then end this process.
+        "quit" => {
+            log_msg("quitting: a newer daemon asked for the port");
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                std::process::exit(0);
+            });
+            vec![Line::reply(seq, true)]
+        }
         other => vec![Line::error(
             seq,
             "unknown",

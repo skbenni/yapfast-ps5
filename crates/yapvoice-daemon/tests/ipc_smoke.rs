@@ -213,3 +213,49 @@ fn refuses_an_app_of_another_protocol_version() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_new_daemon_takes_the_port_over() {
+    let dir = std::env::temp_dir().join(format!("yapvoice-takeover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = 17994u16;
+    let spawn = || {
+        Command::new(env!("CARGO_BIN_EXE_yapvoice-daemon"))
+            .env("YAPVOICE_DIR", &dir)
+            .env("YAPVOICE_BACKEND", "mock")
+            .env("YAPVOICE_PORT", port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon")
+    };
+    let mut old = spawn();
+    let _ = connect_with_retry(port, 5);
+    sleep(Duration::from_millis(300));
+    let mut new = spawn();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exited = loop {
+        if let Ok(Some(status)) = old.try_wait() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        sleep(Duration::from_millis(100));
+    };
+    assert!(exited.is_some(), "old daemon did not quit");
+    sleep(Duration::from_millis(1500));
+    assert!(new.try_wait().unwrap().is_none(), "new daemon did not keep running");
+    let token = std::fs::read_to_string(dir.join("token")).unwrap();
+    let stream = connect_with_retry(port, 5);
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    writeln!(writer, "C 1 hello 2 {} app", token.trim()).unwrap();
+    assert!(read_until(&mut reader, "S 1 ok", 5).contains("S 1 ok"));
+    let _ = new.kill();
+    let _ = new.wait();
+    let _ = old.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
