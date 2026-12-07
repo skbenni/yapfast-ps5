@@ -31,7 +31,8 @@ bool load()
         return g_open != nullptr;
     g_tried = true;
     int module = -1;
-    for (const char *path : {"libSceAudioIn.sprx", "/system/common/lib/libSceAudioIn.sprx"})
+    static const char *const kPaths[] = {"libSceAudioIn.sprx", "/system/common/lib/libSceAudioIn.sprx"};
+    for (const char *path : kPaths)
     {
         module = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
         yap_app_log_line("mic: load %s -> 0x%08x", path, static_cast<unsigned>(module));
